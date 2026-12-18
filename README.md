@@ -1,4 +1,4 @@
-# FL-VideoMode — Standalone Video Mode Plugin for Vanilla Freelancer
+# FL-VideoMode - Standalone Video Mode Plugin for Vanilla Freelancer
 
 ![FL Video Mode v0.1.0 Preview](FL-Video-Mode_v0.1.0_preview.png)
 

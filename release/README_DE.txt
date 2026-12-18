@@ -76,6 +76,14 @@ FUNKTIONEN
   - Unverwundbar              : God-Mode (schützt Missions-Unverwundbarkeit)
 
 --------------------------------------------------------------------------------
+KONFIGURATION (EXE\VideoMode.ini)
+--------------------------------------------------------------------------------
+  - Language = en      (en = Englisch, de = Deutsch, auto = Windows-Sprache)
+  - ShowButton = 1     (1 = VIDEO-Button beim Start zeigen, 0 = ausgeblendet)
+  - PosX / PosY        (Panel-Position, wird beim Verschieben gespeichert)
+  - ToggleButtonKey    (Standard: F10) / QuickStartKey (Standard: F9)
+
+--------------------------------------------------------------------------------
 DEINSTALLATION
 --------------------------------------------------------------------------------
 Entferne die Zeile "VideoMode.dll" aus EXE\dacom.ini und lösche VideoMode.dll

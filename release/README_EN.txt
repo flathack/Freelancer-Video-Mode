@@ -56,6 +56,14 @@ FEATURES
   - NPC stealth, Ghost mode (no collisions), God mode (invincibility)
 
 --------------------------------------------------------------------------------
+CONFIGURATION (EXE\VideoMode.ini)
+--------------------------------------------------------------------------------
+  - Language = en      (en = English, de = German, auto = Windows language)
+  - ShowButton = 1     (1 = show VIDEO button at startup, 0 = hidden until F10)
+  - PosX / PosY        (panel position, saved automatically when dragged)
+  - ToggleButtonKey    (default: F10) / QuickStartKey (default: F9)
+
+--------------------------------------------------------------------------------
 UNINSTALL
 --------------------------------------------------------------------------------
 Remove "VideoMode.dll" from EXE\dacom.ini and delete VideoMode.dll and

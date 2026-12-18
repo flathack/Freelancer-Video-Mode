@@ -1,53 +1,62 @@
-# FL-VideoMode - Standalone Video Mode Plugin for Vanilla Freelancer
+# FL Video Mode
 
-![FL Video Mode v0.1.0 Preview](FL-Video-Mode_v0.1.0_preview.png)
+![FL Video Mode Preview](FL-Video-Mode_v0.1.0_preview.png)
 
-A standalone **32-bit DLL plugin (`VideoMode.dll`)** for **Vanilla Freelancer (1.0 / 1.1)** (including HD Edition and other vanilla-based setups). It adds a full cinematic video & camera mode directly into the standard Freelancer interface (Direct3D 8 / `rp8.dll`, compatible with DXWrapper, d3d8to9, dgVoodoo2, FLAR, and Proton/Wine) without modifying `Freelancer.exe` or game data files.
+A standalone cinematic camera & video mode plugin (`VideoMode.dll`) for **Vanilla Freelancer (1.0 / 1.1)**, **Freelancer HD Edition**, and vanilla-based mods. Integrates directly into the standard Freelancer HUD without modifying `Freelancer.exe` or game data files.
 
----
-
-## Folder Structure
-
-- `release/` — Ready-to-distribute mod package (`EXE/VideoMode.dll`, `EXE/VideoMode.ini`, `README_EN.txt`, `README_DE.txt`)
-- `src/` — Self-contained C++17 source code with zero third-party runtime dependencies
-  - `dllmain.cpp` — DACOM plugin entry point (automatically stays inactive on `FLServer.exe`)
-  - `fl_addresses.h` — Verified retail Freelancer 1.0/1.1 addresses, struct layouts, and `common.dll`/`server.dll` exports
-  - `fl_hooks.h/.cpp` — Byte-verified x86 trampolines, D3D8 capture (`rp8.dll` IAT + `DALib::Pipeline` fallback), and message-pump key handling
-  - `d3d8_mini.h` — Minimal Direct3D 8 COM definitions (no legacy DX8 SDK required)
-  - `video_mode.h/.cpp` — Camera smoothing (quaternion Slerp), chase/NPC follow cam, orbit, ship lights, audio/chatter/soundtrack, and Singleplayer flight controls
-  - `overlay_ui.h/.cpp` — Native Direct3D 8 translucent HUD overlay (English default, optional German via `VideoMode.ini`, draggable, click-consuming)
-  - `soundtrack.h/.cpp` — Dynamically reads all music tracks from `DATA\AUDIO\music.ini`
-  - `config.h/.cpp` — `VideoMode.ini` configuration loader & position persistence
-  - `i18n.h` — English & German UI strings
-- `CMakeLists.txt`, `build_mingw.sh`, `build_msvc.bat` — Build scripts for Linux (MinGW-w64) and Windows (Visual Studio)
+Compatible with Direct3D 8, DXWrapper, d3d8to9, dgVoodoo2, FLAR, and Wine/Proton.
 
 ---
 
-## Installation (Vanilla Freelancer)
+## Installation
 
-1. Copy `release/EXE/VideoMode.dll` and `release/EXE/VideoMode.ini` into your Freelancer `EXE\` folder.
-2. Open `EXE\dacom.ini` and add `VideoMode.dll` at the end of the `[Libraries]` section.
-3. Launch Freelancer — while flying in space, a compact **VIDEO** button appears in the top-left corner (`F10` toggles visibility, `F9` quick-starts/stops Video Mode, `Esc` or the top-left `X` exits).
+1. Download the latest release ZIP from **Releases**.
+2. Copy `EXE\VideoMode.dll` and `EXE\VideoMode.ini` into your Freelancer `EXE\` folder.
+3. Open `EXE\dacom.ini` and add `VideoMode.dll` at the end of the `[Libraries]` section:
+   ```ini
+   [Libraries]
+   ...
+   VideoMode.dll
+   ```
+4. Launch Freelancer. While flying in space, a compact **VIDEO** button appears in the top-left corner.
 
----
-
-## Building from Source
-
-### Linux (MinGW-w64 cross-compile)
-```bash
-chmod +x build_mingw.sh
-./build_mingw.sh
-```
-
-### Windows (Visual Studio 2022, Win32 / x86)
-```cmd
-build_msvc.bat
-```
-
-Output is written to `release/EXE/VideoMode.dll` (statically linked, no extra runtime DLLs needed).
+**For Mod Owners:** You can bundle `EXE\VideoMode.dll`, `EXE\VideoMode.ini`, and the `dacom.ini` entry directly with your mod. Do not add it to `dacomsrv.ini` (server-side) - the plugin also detects `FLServer.exe` and stays inactive automatically. Custom mod soundtracks in `DATA\AUDIO\music.ini` are picked up automatically.
 
 ---
 
-## Multiplayer Safety
+## Controls
 
-In multiplayer, all camera, HUD-hiding, lighting, and audio features remain available (Pilot, Chase cam, NPC follow, smoothing, ship lights, own ship sounds, NPC chatter, soundtrack). All flight & physics overrides (cruise speed, turn rate, strafe strength, NPC stealth, ghost mode, god mode) are automatically locked to Singleplayer only.
+| Input | Action |
+|---|---|
+| **VIDEO** button | Start Video Mode immediately |
+| **Settings** button | Open settings panel (drag title bar to move) |
+| **F10** | Show / hide the VIDEO button |
+| **F9** | Quick start / stop Video Mode |
+| **Esc** | Exit Video Mode (without opening the pause menu) |
+| **Mouse to top-left** | Reveal golden **X** exit button while filming |
+| **Mouse wheel** *(SP, while filming)* | Adjust cruise speed live (`±25 m/s`, `Shift ±1`, `Ctrl ±250`) |
+
+---
+
+## Features
+
+- **Camera** - Hide HUD completely, or keep cockpit/ship without HUD. Choose **Pilot**, **Chase cam**, or **NPC follow** (target any NPC ship while still flying your own). Configurable viewpoint, distance, elevation, orbit speed, quaternion smoothing, and ship lights toggle.
+- **Audio** - Mute own ship sounds, toggle NPC background chatter, and pick any track from `DATA\AUDIO\music.ini`.
+- **Flight *(Singleplayer only)*** - Custom cruise speed (`1-5,000 m/s`), turn rate, side/vertical strafe strength, NPC stealth, ghost mode (no collisions), and god mode.
+
+**Multiplayer Safe:** All Flight & physics overrides are automatically locked in Multiplayer. Camera, HUD-hiding, lighting, and audio features remain available.
+
+---
+
+## Configuration (`EXE\VideoMode.ini`)
+
+- `Language = en` - `en` (English, default), `de` (German), or `auto` (Windows language)
+- `ShowButton = 1` - Show (`1`) or hide (`0`) the VIDEO button at startup
+- `PosX` / `PosY` - Panel position (saved automatically when dragged)
+- `ToggleButtonKey = F10` / `QuickStartKey = F9` - Custom hotkeys (`F1`-`F12`, `Insert`, `Home`, `Pause`, `Scroll`, or `none`)
+
+---
+
+## Uninstall
+
+Remove `VideoMode.dll` from `EXE\dacom.ini` and delete `VideoMode.dll` and `VideoMode.ini` from your `EXE\` folder.

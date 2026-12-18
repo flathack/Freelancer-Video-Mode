@@ -134,14 +134,17 @@ namespace exe
     constexpr uintptr_t kRenderMgrWindow       = 0x006679f4; // HWND
     constexpr uintptr_t kRenderSurfaceWidth    = 0x00610850; // unsigned
     constexpr uintptr_t kRenderSurfaceHeight   = 0x00610854; // unsigned
-    constexpr uintptr_t kDisplayDataPath       = 0x00679e0c; // const char* (FClientPathString::Text at +0)
+    constexpr uintptr_t kDisplayDataPath       = 0x00679e0c; // inline char[0x104] (FClientPathString::Text)
     constexpr uintptr_t kNnMainHasActivePanel  = 0x0045a470; // cdecl() -> bool
     constexpr uintptr_t kIsLetterboxVisible    = 0x0041a3e0; // cdecl() -> int
     constexpr uintptr_t kIdsResMgr             = 0x0067eca8; // void*
     constexpr uintptr_t kGetIdsStringFallback  = 0x004347e0; // cdecl(void* mgr, unsigned ids, wchar_t* buf, int chars) -> unsigned
 
-    // Verified retail struct offsets
-    constexpr size_t kObjRW_WatchableOffset    = 0x08;
+    // Verified retail struct offsets & bitmasks
+    constexpr unsigned kShipClassMask          = 0x503u; // CObject::ClassShip
+    constexpr int      kRp8DeviceOffset        = 0x130;  // RP8 IRenderPipeline -> IDirect3DDevice8*
+    constexpr int      kSoundSlotAttachHandle  = 39;     // FSoundSource::GetAttachHandle() vtable slot
+    constexpr size_t   kObjRW_WatchableOffset  = 0x08;
     constexpr size_t kObjRW_CObjectOffset      = 0x10;
     constexpr size_t kCObject_OrientOffset     = 0x08;
     constexpr size_t kCObject_ClassOffset      = 0x4c;
@@ -298,7 +301,7 @@ inline void* GetPlayerShipObject()
     void* obj = ObjRW_CObject(rw);
     if (!obj) return nullptr;
     unsigned cls = *reinterpret_cast<unsigned*>(reinterpret_cast<char*>(obj) + exe::kCObject_ClassOffset);
-    return ((cls & 0x503u) == 0x503u) ? obj : nullptr;
+    return ((cls & exe::kShipClassMask) == exe::kShipClassMask) ? obj : nullptr;
 }
 
 inline float GetLastPlayerThrottle()

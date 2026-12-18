@@ -35,19 +35,26 @@ namespace
         if (!name || !*name) return fallback;
         std::string s = ToLower(name);
         if (s == "none" || s == "0" || s == "off") return 0;
-        if (s.size() >= 2 && s[0] == 'f')
+
+        // Function keys F1..F12 (strictly digits after 'f')
+        if (s.size() >= 2 && s.size() <= 3 && s[0] == 'f' &&
+            std::all_of(s.begin() + 1, s.end(), [](char c) { return std::isdigit(static_cast<unsigned char>(c)) != 0; }))
         {
             int n = std::atoi(s.c_str() + 1);
             if (n >= 1 && n <= 12) return static_cast<unsigned>(VK_F1 + (n - 1));
         }
+
         if (s == "insert" || s == "ins") return VK_INSERT;
         if (s == "home") return VK_HOME;
         if (s == "pause") return VK_PAUSE;
         if (s == "scroll" || s == "scrolllock") return VK_SCROLL;
-        if (s.size() > 2 && s[0] == '0' && s[1] == 'x')
-            return static_cast<unsigned>(std::strtoul(s.c_str(), nullptr, 16));
-        unsigned num = static_cast<unsigned>(std::strtoul(s.c_str(), nullptr, 10));
-        return num ? num : fallback;
+
+        char* end = nullptr;
+        int base = (s.size() > 2 && s[0] == '0' && s[1] == 'x') ? 16 : 10;
+        unsigned long num = std::strtoul(s.c_str(), &end, base);
+        if (end && *end == '\0' && num > 0 && num <= 0xFF)
+            return static_cast<unsigned>(num);
+        return fallback;
     }
 }
 

@@ -16,6 +16,12 @@ namespace video_mode
 
 namespace
 {
+    constexpr float kDegToRad           = 0.01745329252f;
+    constexpr float kTwoPi              = 6.283185307f;
+    constexpr int   kExitRevealWidth    = 108;
+    constexpr int   kExitRevealHeight   = 90;
+    constexpr DWORD kSpaceTickTimeoutMs = 250;
+
     constexpr int   kSpeeds[]    = {0, 100, 200, 300, 500, 1000, 1500, 2000, 3000, 4000, 5000};
     constexpr int   kRates[]     = {100, 75, 50, 25, 125, 150};
     constexpr int   kStrength[]  = {100, 75, 50, 25, 10, 0};
@@ -187,7 +193,7 @@ namespace
     {
         if (!cobj) return false;
         unsigned cls = *reinterpret_cast<const unsigned*>(reinterpret_cast<const char*>(cobj) + fl::exe::kCObject_ClassOffset);
-        return (cls & 0x503u) == 0x503u;
+        return (cls & fl::exe::kShipClassMask) == fl::exe::kShipClassMask;
     }
 
     void CenterVideoCursor()
@@ -208,32 +214,11 @@ namespace
         fl::QueueMouseMoveEvent();
     }
 
-    void UpdateLights(void* ship)
+    template <typename Visitor>
+    void ForEachShipLight(void* ship, Visitor&& visit)
     {
-        if (g_darkShip == ship) return;
-        if (g_darkShip && fl::GetPlayerShipObject() == g_darkShip &&
-            fl::g_api.CEquipTraverser_Ctor && fl::g_api.CEquipManager_Traverse &&
-            fl::g_api.CELightEquip_Cast && fl::g_api.CEquip_GetID && fl::g_api.CEquip_Activate)
-        {
-            void* mgr = reinterpret_cast<char*>(g_darkShip) + fl::exe::kCEqObj_EquipMgrOffset;
-            fl::EquipTraverser walk{};
-            fl::g_api.CEquipTraverser_Ctor(&walk, 1);
-            while (void* eq = fl::g_api.CEquipManager_Traverse(mgr, walk))
-            {
-                if (void* light = fl::g_api.CELightEquip_Cast(eq))
-                {
-                    unsigned short id = fl::g_api.CEquip_GetID(light);
-                    if (std::find(g_litIds.begin(), g_litIds.end(), id) != g_litIds.end())
-                        fl::g_api.CEquip_Activate(light, true);
-                }
-            }
-        }
-        g_darkShip = ship;
-        g_litIds.clear();
-        if (!ship) return;
-        if (!fl::g_api.CEquipTraverser_Ctor || !fl::g_api.CEquipManager_Traverse ||
-            !fl::g_api.CELightEquip_Cast || !fl::g_api.CEquip_IsActive ||
-            !fl::g_api.CEquip_GetID || !fl::g_api.CEquip_Activate)
+        if (!ship || !fl::g_api.CEquipTraverser_Ctor || !fl::g_api.CEquipManager_Traverse ||
+            !fl::g_api.CELightEquip_Cast)
             return;
 
         void* mgr = reinterpret_cast<char*>(ship) + fl::exe::kCEqObj_EquipMgrOffset;
@@ -242,14 +227,39 @@ namespace
         while (void* eq = fl::g_api.CEquipManager_Traverse(mgr, walk))
         {
             if (void* light = fl::g_api.CELightEquip_Cast(eq))
-            {
-                if (fl::g_api.CEquip_IsActive(light))
-                {
-                    g_litIds.push_back(fl::g_api.CEquip_GetID(light));
-                    fl::g_api.CEquip_Activate(light, false);
-                }
-            }
+                visit(light);
         }
+    }
+
+    void UpdateLights(void* ship)
+    {
+        if (g_darkShip == ship) return;
+
+        // Re-enable only the lights that were originally active on our previously darkened ship
+        if (g_darkShip && fl::GetPlayerShipObject() == g_darkShip &&
+            fl::g_api.CEquip_GetID && fl::g_api.CEquip_Activate)
+        {
+            ForEachShipLight(g_darkShip, [](void* light)
+            {
+                unsigned short id = fl::g_api.CEquip_GetID(light);
+                if (std::find(g_litIds.begin(), g_litIds.end(), id) != g_litIds.end())
+                    fl::g_api.CEquip_Activate(light, true);
+            });
+        }
+
+        g_darkShip = ship;
+        g_litIds.clear();
+        if (!ship || !fl::g_api.CEquip_IsActive || !fl::g_api.CEquip_GetID || !fl::g_api.CEquip_Activate)
+            return;
+
+        ForEachShipLight(ship, [](void* light)
+        {
+            if (fl::g_api.CEquip_IsActive(light))
+            {
+                g_litIds.push_back(fl::g_api.CEquip_GetID(light));
+                fl::g_api.CEquip_Activate(light, false);
+            }
+        });
     }
 
     const void* ValidNpcShip(void* objRW)
@@ -436,6 +446,27 @@ namespace
         ++g_uiVersion;
     }
 
+    // Build ship-local chase/orbit orientation matrix (columns: right, up, back).
+    // The camera looks along -Z, so +Z always points away from the subject.
+    void ComputeChaseBasis(const void* shipObj, float dt, float outBasis[9])
+    {
+        float stepDt = std::clamp(dt, 0.f, 0.1f);
+        g_phase = std::fmod(g_phase + kOrbit[g_ui.Spin] * kDegToRad * stepDt, kTwoPi);
+        float yaw   = g_ui.Angle * 90.f * kDegToRad + g_phase;
+        float pitch = kElevation[g_ui.Height] * kDegToRad;
+        float s = std::sin(yaw), c = std::cos(yaw), u = std::sin(pitch), v = std::cos(pitch);
+
+        const auto& M = *reinterpret_cast<const fl::Matrix3*>(
+            reinterpret_cast<const char*>(shipObj) + fl::exe::kCObject_OrientOffset);
+        for (int i = 0; i < 3; ++i)
+        {
+            float back = s * M.m[i][0] + c * M.m[i][2];
+            outBasis[i * 3 + 0] = c * M.m[i][0] - s * M.m[i][2];
+            outBasis[i * 3 + 1] = v * M.m[i][1] - u * back;
+            outBasis[i * 3 + 2] = v * back + u * M.m[i][1];
+        }
+    }
+
     void ApplyCamera(fl::SpaceCamera* cam, float dt)
     {
         if (!g_active) return;
@@ -452,9 +483,8 @@ namespace
         if (g_ui.Mode == NpcView)
         {
             if (g_focus.Target)
-            {
                 watchedRW = reinterpret_cast<char*>(const_cast<void*>(g_focus.Target)) - fl::exe::kObjRW_WatchableOffset;
-            }
+
             if (!ValidNpcShip(watchedRW))
             {
                 Stop();
@@ -480,23 +510,8 @@ namespace
         float targetQ[4];
         if (g_ui.Mode != PilotView)
         {
-            constexpr float kRad = 0.01745329252f;
-            float stepDt = std::clamp(dt, 0.f, 0.1f);
-            g_phase = std::fmod(g_phase + kOrbit[g_ui.Spin] * kRad * stepDt, 6.283185307f);
-            float yaw   = g_ui.Angle * 90.f * kRad + g_phase;
-            float pitch = kElevation[g_ui.Height] * kRad;
-            float s = std::sin(yaw), c = std::cos(yaw), u = std::sin(pitch), v = std::cos(pitch);
-
-            const auto& M = *reinterpret_cast<const fl::Matrix3*>(
-                reinterpret_cast<const char*>(shipObj) + fl::exe::kCObject_OrientOffset);
             float basis[9];
-            for (int i = 0; i < 3; ++i)
-            {
-                float back = s * M.m[i][0] + c * M.m[i][2];
-                basis[i * 3 + 0] = c * M.m[i][0] - s * M.m[i][2];
-                basis[i * 3 + 1] = v * M.m[i][1] - u * back;
-                basis[i * 3 + 2] = v * back + u * M.m[i][1];
-            }
+            ComputeChaseBasis(shipObj, dt, basis);
             MatToQuat(basis, targetQ);
         }
         else
@@ -524,6 +539,8 @@ namespace
         const fl::Vec3& p = fl::ObjRW_GetPosition((g_ui.Mode == NpcView) ? watchedRW : playerRW);
         float origin[3] = {p.x, p.y, p.z};
 
+        // Positive offset moves the eye along -Z (just ahead of the ship hull in Pilot view);
+        // negative offset pulls the eye back along +Z (behind the subject in Chase / NPC views).
         float offset = std::max(radius, 1.f) * 1.25f + 4.f;
         if (g_ui.Mode != PilotView)
             offset = -std::max(30.f, radius * 3.8f) * kRange[g_ui.Distance] * 0.01f;
@@ -688,7 +705,7 @@ void OnRenderTick()
 {
     if (!g_inFlight && !g_active) return;
     DWORD now = GetTickCount();
-    if (!fl::GetPlayerShipObject() || (now - g_lastSpaceTick > 250))
+    if (!fl::GetPlayerShipObject() || (now - g_lastSpaceTick > kSpaceTickTimeoutMs))
     {
         if (g_active) Stop();
         g_inFlight = false;
@@ -758,7 +775,7 @@ void OnSpaceFrame(float dt)
 
         int mx = fl::GetCursorX();
         int my = fl::GetCursorY();
-        bool reveal = !g_steering && mx >= 0 && my >= 0 && mx < 108 && my < 90;
+        bool reveal = !g_steering && mx >= 0 && my >= 0 && mx < kExitRevealWidth && my < kExitRevealHeight;
         if (reveal != g_revealExit)
         {
             g_revealExit = reveal;
@@ -842,10 +859,10 @@ bool ShouldMuteSoundSource(void* soundSource)
         return shipRW && fl::ObjRW_GetIndex(shipRW) == silent;
     }
 
-    // Virtual slot 39 (+0x9c): FSoundSource::GetAttachHandle() -> -1 for 2D, engine instance id for 3D
+    // Virtual slot kSoundSlotAttachHandle: FSoundSource::GetAttachHandle() -> -1 for 2D, engine instance id for 3D
     using GetAttachFn = long(FL_THISCALL*)(void*);
     void** vt = reinterpret_cast<void**>(vtAddr);
-    long attach = reinterpret_cast<GetAttachFn>(vt[39])(soundSource);
+    long attach = reinterpret_cast<GetAttachFn>(vt[fl::exe::kSoundSlotAttachHandle])(soundSource);
     return attach == silent;
 }
 

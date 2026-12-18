@@ -197,6 +197,33 @@ flvm_d3d8::IDirect3DDevice8* g_device   = nullptr;
 void**            g_createDevSlot       = nullptr;
 void**            g_resetSlot           = nullptr;
 
+bool PatchVTableSlot(void** slot, void* replacement, void** origOut, void*** savedSlotOut)
+{
+    if (!slot || *slot == replacement) return false;
+    DWORD oldProt = 0;
+    if (!VirtualProtect(slot, sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt))
+        return false;
+    if (origOut)      *origOut      = *slot;
+    if (savedSlotOut) *savedSlotOut = slot;
+    *slot = replacement;
+    DWORD dummy = 0;
+    VirtualProtect(slot, sizeof(void*), oldProt, &dummy);
+    return true;
+}
+
+void RestoreVTableSlot(void**& slot, void* original)
+{
+    if (!slot || !original) return;
+    DWORD oldProt = 0;
+    if (VirtualProtect(slot, sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt))
+    {
+        *slot = original;
+        DWORD dummy = 0;
+        VirtualProtect(slot, sizeof(void*), oldProt, &dummy);
+    }
+    slot = nullptr;
+}
+
 HRESULT __stdcall Hook_Reset(flvm_d3d8::IDirect3DDevice8* dev, flvm_d3d8::D3DPRESENT_PARAMETERS* pp)
 {
     overlay_ui::OnLostDevice();
@@ -204,6 +231,21 @@ HRESULT __stdcall Hook_Reset(flvm_d3d8::IDirect3DDevice8* dev, flvm_d3d8::D3DPRE
     if (SUCCEEDED(hr))
         overlay_ui::OnResetDevice(dev);
     return hr;
+}
+
+void AttachDeviceResetHook(flvm_d3d8::IDirect3DDevice8* dev)
+{
+    if (!dev) return;
+    g_device = dev;
+    void** vt = *reinterpret_cast<void***>(dev);
+    if (vt)
+    {
+        PatchVTableSlot(&vt[flvm_d3d8::kDevSlot_Reset],
+                        reinterpret_cast<void*>(&Hook_Reset),
+                        reinterpret_cast<void**>(&g_origReset),
+                        &g_resetSlot);
+    }
+    overlay_ui::OnResetDevice(dev);
 }
 
 HRESULT __stdcall Hook_CreateDevice(flvm_d3d8::IDirect3D8* d3d, UINT adapter, UINT devType,
@@ -215,23 +257,7 @@ HRESULT __stdcall Hook_CreateDevice(flvm_d3d8::IDirect3D8* d3d, UINT adapter, UI
         overlay_ui::OnLostDevice();
     HRESULT hr = g_origCreateDevice(d3d, adapter, devType, focusWnd, behavior, pp, outDev);
     if (SUCCEEDED(hr) && outDev && *outDev)
-    {
-        g_device = *outDev;
-        void** vt = *reinterpret_cast<void***>(g_device);
-        if (vt && vt[flvm_d3d8::kDevSlot_Reset] != reinterpret_cast<void*>(&Hook_Reset))
-        {
-            DWORD oldProt = 0;
-            if (VirtualProtect(&vt[flvm_d3d8::kDevSlot_Reset], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt))
-            {
-                g_resetSlot = &vt[flvm_d3d8::kDevSlot_Reset];
-                g_origReset = reinterpret_cast<ResetFn>(vt[flvm_d3d8::kDevSlot_Reset]);
-                vt[flvm_d3d8::kDevSlot_Reset] = reinterpret_cast<void*>(&Hook_Reset);
-                DWORD dummy = 0;
-                VirtualProtect(&vt[flvm_d3d8::kDevSlot_Reset], sizeof(void*), oldProt, &dummy);
-            }
-        }
-        overlay_ui::OnResetDevice(g_device);
-    }
+        AttachDeviceResetHook(*outDev);
     return hr;
 }
 
@@ -241,17 +267,12 @@ flvm_d3d8::IDirect3D8* __stdcall Hook_Direct3DCreate8(UINT sdkVer)
     if (d3d && !g_origCreateDevice)
     {
         void** vt = *reinterpret_cast<void***>(d3d);
-        if (vt[flvm_d3d8::kD3D8Slot_CreateDevice] != reinterpret_cast<void*>(&Hook_CreateDevice))
+        if (vt)
         {
-            DWORD oldProt = 0;
-            if (VirtualProtect(&vt[flvm_d3d8::kD3D8Slot_CreateDevice], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt))
-            {
-                g_createDevSlot = &vt[flvm_d3d8::kD3D8Slot_CreateDevice];
-                g_origCreateDevice = reinterpret_cast<CreateDeviceFn>(vt[flvm_d3d8::kD3D8Slot_CreateDevice]);
-                vt[flvm_d3d8::kD3D8Slot_CreateDevice] = reinterpret_cast<void*>(&Hook_CreateDevice);
-                DWORD dummy = 0;
-                VirtualProtect(&vt[flvm_d3d8::kD3D8Slot_CreateDevice], sizeof(void*), oldProt, &dummy);
-            }
+            PatchVTableSlot(&vt[flvm_d3d8::kD3D8Slot_CreateDevice],
+                            reinterpret_cast<void*>(&Hook_CreateDevice),
+                            reinterpret_cast<void**>(&g_origCreateDevice),
+                            &g_createDevSlot);
         }
     }
     return d3d;
@@ -303,10 +324,12 @@ using PeekMessageAFn = BOOL(WINAPI*)(LPMSG, HWND, UINT, UINT, UINT);
 GetMessageAFn  g_origGetMessageA  = nullptr;
 PeekMessageAFn g_origPeekMessageA = nullptr;
 
+constexpr LPARAM kKeyPreviousStateBit = 0x40000000;
+
 bool HandleKeyMessage(UINT msg, WPARAM wp, LPARAM lp)
 {
     if (msg != WM_KEYDOWN && msg != WM_SYSKEYDOWN) return false;
-    bool firstPress = (lp & 0x40000000) == 0;
+    bool firstPress = (lp & kKeyPreviousStateBit) == 0;
     if (wp == VK_ESCAPE && video_mode::Recording())
     {
         video_mode::Stop();
@@ -439,36 +462,30 @@ using CommTickVoiceFn = bool(FL_THISCALL*)(void*, float);
 CommPlayLineFn  g_origCommPlayLine  = nullptr;
 CommTickVoiceFn g_origCommTickVoice = nullptr;
 
+template <typename CallFn>
+bool CallWithOptionalChatterMute(void* commChannel, CallFn&& call)
+{
+    auto* base = reinterpret_cast<char*>(commChannel);
+    bool isPositional = (*reinterpret_cast<unsigned char*>(base + fl::exe::kComm_PositionalOffset)) != 0;
+    if (!isPositional || !video_mode::MuteChatter())
+        return call();
+
+    float* atten = reinterpret_cast<float*>(base + fl::exe::kComm_AttenOffset);
+    float saved = *atten;
+    *atten = -96.0f;
+    bool result = call();
+    *atten = saved;
+    return result;
+}
+
 bool FL_THISCALL Hook_CommPlayLine(void* self, void* line)
 {
-    auto* base = reinterpret_cast<char*>(self);
-    bool positional = (*reinterpret_cast<unsigned char*>(base + fl::exe::kComm_PositionalOffset)) != 0;
-    if (positional && video_mode::MuteChatter())
-    {
-        float* atten = reinterpret_cast<float*>(base + fl::exe::kComm_AttenOffset);
-        float saved = *atten;
-        *atten = -96.0f;
-        bool r = g_origCommPlayLine(self, line);
-        *atten = saved;
-        return r;
-    }
-    return g_origCommPlayLine(self, line);
+    return CallWithOptionalChatterMute(self, [&]() { return g_origCommPlayLine(self, line); });
 }
 
 bool FL_THISCALL Hook_CommTickVoice(void* self, float dt)
 {
-    auto* base = reinterpret_cast<char*>(self);
-    bool positional = (*reinterpret_cast<unsigned char*>(base + fl::exe::kComm_PositionalOffset)) != 0;
-    if (positional && video_mode::MuteChatter())
-    {
-        float* atten = reinterpret_cast<float*>(base + fl::exe::kComm_AttenOffset);
-        float saved = *atten;
-        *atten = -96.0f;
-        bool r = g_origCommTickVoice(self, dt);
-        *atten = saved;
-        return r;
-    }
-    return g_origCommTickVoice(self, dt);
+    return CallWithOptionalChatterMute(self, [&]() { return g_origCommTickVoice(self, dt); });
 }
 
 // Common.dll physics & AI detours
@@ -715,7 +732,7 @@ flvm_d3d8::IDirect3DDevice8* GetD3DDevice()
 {
     if (!g_device)
     {
-        // Fallback: retail RP8.dll stores IDirect3DDevice8* at DALib::Pipeline + 0x130
+        // Fallback: retail RP8.dll stores IDirect3DDevice8* at DALib::Pipeline + kRp8DeviceOffset
         HMODULE dalib = GetModuleHandleA("DALib.dll");
         if (dalib)
         {
@@ -723,25 +740,8 @@ flvm_d3d8::IDirect3DDevice8* GetD3DDevice()
                 reinterpret_cast<void*>(GetProcAddress(dalib, "?Pipeline@DALib@@3PAUIRenderPipeline@@A")));
             if (pipe && *pipe)
             {
-                auto* dev = *reinterpret_cast<flvm_d3d8::IDirect3DDevice8**>(*pipe + 0x130);
-                if (dev)
-                {
-                    g_device = dev;
-                    void** vt = *reinterpret_cast<void***>(g_device);
-                    if (!g_origReset && vt && vt[flvm_d3d8::kDevSlot_Reset] != reinterpret_cast<void*>(&Hook_Reset))
-                    {
-                        DWORD oldProt = 0;
-                        if (VirtualProtect(&vt[flvm_d3d8::kDevSlot_Reset], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt))
-                        {
-                            g_resetSlot = &vt[flvm_d3d8::kDevSlot_Reset];
-                            g_origReset = reinterpret_cast<ResetFn>(vt[flvm_d3d8::kDevSlot_Reset]);
-                            vt[flvm_d3d8::kDevSlot_Reset] = reinterpret_cast<void*>(&Hook_Reset);
-                            DWORD dummy = 0;
-                            VirtualProtect(&vt[flvm_d3d8::kDevSlot_Reset], sizeof(void*), oldProt, &dummy);
-                        }
-                    }
-                    overlay_ui::OnResetDevice(g_device);
-                }
+                auto* dev = *reinterpret_cast<flvm_d3d8::IDirect3DDevice8**>(*pipe + fl::exe::kRp8DeviceOffset);
+                if (dev) AttachDeviceResetHook(dev);
             }
         }
     }
@@ -893,26 +893,8 @@ void UninstallAll()
         g_origWndProc = nullptr;
     }
 
-    if (g_resetSlot && g_origReset)
-    {
-        DWORD oldProt = 0;
-        if (VirtualProtect(g_resetSlot, sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt))
-        {
-            *g_resetSlot = reinterpret_cast<void*>(g_origReset);
-            DWORD dummy = 0;
-            VirtualProtect(g_resetSlot, sizeof(void*), oldProt, &dummy);
-        }
-    }
-    if (g_createDevSlot && g_origCreateDevice)
-    {
-        DWORD oldProt = 0;
-        if (VirtualProtect(g_createDevSlot, sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt))
-        {
-            *g_createDevSlot = reinterpret_cast<void*>(g_origCreateDevice);
-            DWORD dummy = 0;
-            VirtualProtect(g_createDevSlot, sizeof(void*), oldProt, &dummy);
-        }
-    }
+    RestoreVTableSlot(g_resetSlot, reinterpret_cast<void*>(g_origReset));
+    RestoreVTableSlot(g_createDevSlot, reinterpret_cast<void*>(g_origCreateDevice));
 
     for (auto it = g_patches.rbegin(); it != g_patches.rend(); ++it)
     {

@@ -356,7 +356,233 @@ void DrawToggleRow(int y, int pad, int w, const wchar_t* label, bool state,
     FillRectSolid(pad, y + kRowH - 1, w - pad, y + kRowH, kColDivider);
 }
 
-// Compute layout height, build hitboxes, and render into g_cv.pixels
+// Layout metrics
+constexpr int kCompactW     = 112;
+constexpr int kCompactH     = 62;
+constexpr int kExpandedW    = 312;
+constexpr int kPanelPad     = 14;
+constexpr int kRowH         = 30;
+constexpr int kExitBtnX     = 24;
+constexpr int kExitBtnY     = 44;
+constexpr int kExitBtnW     = 38;
+constexpr int kExitBtnH     = 36;
+
+// Compute total height of the expanded settings panel for the active view
+int ComputeExpandedHeight(const video_mode::UiState& st)
+{
+    int h = 10 + 32; // top padding + title bar
+    if (st.HelpOpen)
+        return h + 288 + 28 + 14;
+
+    if (st.PickerOpen)
+    {
+        const auto& tracks = soundtrack::Tracks();
+        int rowsOnPage = std::min(8, std::max(0, static_cast<int>(tracks.size()) - st.Page * 8));
+        return h + kRowH + 26 + rowsOnPage * 26 + 10 + 30 + 12;
+    }
+
+    h += 34; // tabs row
+    if (st.Tab == video_mode::TabCamera)
+    {
+        h += kRowH; // Keep cockpit / ship without HUD
+        if (!st.Natural)
+        {
+            h += kRowH; // Camera mode
+            if (st.Mode != video_mode::PilotView)
+            {
+                if (st.Mode == video_mode::NpcView) h += 22;
+                h += kRowH * 4; // Viewpoint, Distance, Elevation, Orbit speed
+            }
+            h += kRowH; // Smoothing
+        }
+        h += kRowH; // Ship lights
+    }
+    else if (st.Tab == video_mode::TabAudio)
+    {
+        h += kRowH * 2 + 24 + 34;
+    }
+    else // TabFlight
+    {
+        if (!st.SinglePlayer) h += 22;
+        h += kRowH * 7;
+    }
+
+    if (st.NpcLost) h += 22;
+    return h + 8 + 34 + 18 + 10; // launch button + Esc hint + bottom pad
+}
+
+void BeginPanelCanvas(int width, int height, uint32_t bgColor)
+{
+    g_panelW    = width;
+    g_panelH    = height;
+    g_cv.width  = width;
+    g_cv.height = height;
+    g_cv.pixels.assign(static_cast<size_t>(width * height), bgColor);
+    EnsureGdiSurface(width, height);
+    StrokeRect(0, 0, width, height, kColBorder);
+    StrokeRect(1, 1, width - 1, height - 1, kColBorderInner);
+}
+
+void RenderExitButton()
+{
+    g_isExitOnly = true;
+    g_panelX = kExitBtnX;
+    g_panelY = kExitBtnY;
+    BeginPanelCanvas(kExitBtnW, kExitBtnH, kColBgCompact);
+    DrawButton(2, 2, kExitBtnW - 2, kExitBtnH - 2, L"X", g_cv.fontExit, 0, kTextExit, "stop");
+}
+
+void RenderCompactCard(int surfW, int surfH, const i18n::Strings& S)
+{
+    g_panelX = std::clamp(g_savedX, 0, std::max(0, surfW - kCompactW));
+    g_panelY = std::clamp(g_savedY, 0, std::max(0, surfH - kCompactH));
+    BeginPanelCanvas(kCompactW, kCompactH, kColBgCompact);
+    DrawButton(6, 6, kCompactW - 6, 32, S.Video, g_cv.fontHeading, 0, kTextHeading, "start");
+    FillRectSolid(8, 33, kCompactW - 8, 34, kColDivider);
+    DrawButton(6, 35, kCompactW - 6, kCompactH - 5, S.Settings, g_cv.fontSmall, 0, kTextMuted, "panel");
+}
+
+void RenderHelpView(int y, const i18n::Strings& S)
+{
+    auto drawBlock = [&](const wchar_t* head, const wchar_t* t1, const wchar_t* t2)
+    {
+        DrawTextBox(head, kPanelPad, y, kExpandedW - kPanelPad, y + 20, g_cv.fontHeading, kTextSubtitle,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        y += 22;
+        DrawTextBox(t1, kPanelPad, y, kExpandedW - kPanelPad, y + 36, g_cv.fontSmall, kTextBody,
+                    DT_LEFT | DT_WORDBREAK);
+        y += 36;
+        DrawTextBox(t2, kPanelPad, y, kExpandedW - kPanelPad, y + 36, g_cv.fontSmall, kTextBody,
+                    DT_LEFT | DT_WORDBREAK);
+        y += 38;
+    };
+    drawBlock(S.HelpCamHead, S.HelpCam1, S.HelpCam2);
+    drawBlock(S.HelpCruiseHead, S.HelpCruise1, S.HelpCruise2);
+    drawBlock(S.HelpSoundHead, S.HelpSound1, S.HelpSound2);
+    DrawButton(kPanelPad, y, kExpandedW - kPanelPad, y + 28, S.Back, g_cv.fontHeading, kColLaunch, kTextLaunch, "help");
+}
+
+void RenderSoundtrackPicker(int y, const video_mode::UiState& st, const i18n::Strings& S)
+{
+    DrawTextBox(S.Soundtrack, kPanelPad, y, kExpandedW - kPanelPad - 110, y + kRowH, g_cv.fontHeading, kTextHeading,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawButton(kExpandedW - kPanelPad - 108, y + 2, kExpandedW - kPanelPad - 86, y + kRowH - 2,
+               L"\u2039", g_cv.fontArrow, 0, kTextArrow, "page", -1);
+    DrawTextBox(st.PagesText.c_str(), kExpandedW - kPanelPad - 86, y, kExpandedW - kPanelPad - 22, y + kRowH,
+                g_cv.fontNormal, kTextHeading, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    DrawButton(kExpandedW - kPanelPad - 22, y + 2, kExpandedW - kPanelPad, y + kRowH - 2,
+               L"\u203A", g_cv.fontArrow, 0, kTextArrow, "page", 1);
+    FillRectSolid(kPanelPad, y + kRowH - 1, kExpandedW - kPanelPad, y + kRowH, kColDivider);
+    y += kRowH;
+
+    DrawButton(kPanelPad, y, kExpandedW - kPanelPad, y + 25, S.SystemDefault, g_cv.fontNormal,
+               st.Track == 0 ? kColTabSelected : 0, kTextOn, "track_default", 1, 0,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    FillRectSolid(kPanelPad, y + 25, kExpandedW - kPanelPad, y + 26, kColDivider);
+    y += 26;
+
+    const auto& tracks = soundtrack::Tracks();
+    for (int i = 0; i < 8; ++i)
+    {
+        int idx = st.Page * 8 + i;
+        if (idx >= static_cast<int>(tracks.size())) break;
+        bool sel = (st.Track == idx + 1);
+        DrawButton(kPanelPad, y, kExpandedW - kPanelPad, y + 25, tracks[idx].Label.c_str(), g_cv.fontNormal,
+                   sel ? kColTabSelected : 0, sel ? kTextSelected : kTextBody, "track", 1, i,
+                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        FillRectSolid(kPanelPad, y + 25, kExpandedW - kPanelPad, y + 26, kColDivider);
+        y += 26;
+    }
+    y += 10;
+    DrawButton(kPanelPad, y, kExpandedW - kPanelPad, y + 28, S.Back, g_cv.fontHeading, kColLaunch, kTextLaunch, "picker");
+}
+
+int RenderCameraTab(int y, const video_mode::UiState& st, const i18n::Strings& S)
+{
+    int chkId = AddHit(kPanelPad, y + 2, kExpandedW - kPanelPad, y + kRowH - 2, "natural");
+    bool hov = IsHovered(chkId);
+    if (hov) FillRectArgb(kPanelPad, y + 2, kExpandedW - kPanelPad, y + kRowH - 2, kColHover);
+    int bx0 = kPanelPad + 2, by0 = y + 7, bx1 = bx0 + 16, by1 = by0 + 16;
+    if (st.Natural) FillRectArgb(bx0, by0, bx1, by1, kColTabSelected);
+    StrokeRect(bx0, by0, bx1, by1, kColCheckBorder);
+    if (st.Natural)
+        DrawTextBox(L"X", bx0, by0 - 1, bx1, by1, g_cv.fontSmall, kTextOn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    DrawTextBox(S.KeepCockpit, bx1 + 8, y, kExpandedW - kPanelPad, y + kRowH, g_cv.fontNormal,
+                hov ? kTextHover : kTextBody, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    FillRectSolid(kPanelPad, y + kRowH - 1, kExpandedW - kPanelPad, y + kRowH, kColDivider);
+    y += kRowH;
+
+    if (!st.Natural)
+    {
+        int modeId = AddHit(kPanelPad, y + 1, kExpandedW - kPanelPad, y + kRowH - 1, "follow");
+        bool mHov = IsHovered(modeId);
+        if (mHov) FillRectArgb(kPanelPad, y + 1, kExpandedW - kPanelPad, y + kRowH - 1, kColHover);
+        const wchar_t* mTxt = (st.Mode == video_mode::ChaseView) ? S.ModeChase :
+                              (st.Mode == video_mode::NpcView)   ? S.ModeNpc   : S.ModePilot;
+        uint32_t mCol = mHov ? kTextHover : (st.Mode != video_mode::PilotView ? kTextOn : kTextHeading);
+        DrawTextBox(S.CameraMode, kPanelPad + 2, y, kExpandedW - kPanelPad - 130, y + kRowH, g_cv.fontNormal,
+                    mHov ? kTextHover : kTextBody, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        DrawTextBox(mTxt, kExpandedW - kPanelPad - 130, y, kExpandedW - kPanelPad - 4, y + kRowH, g_cv.fontNormal, mCol,
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        FillRectSolid(kPanelPad, y + kRowH - 1, kExpandedW - kPanelPad, y + kRowH, kColDivider);
+        y += kRowH;
+
+        if (st.Mode != video_mode::PilotView)
+        {
+            if (st.Mode == video_mode::NpcView)
+            {
+                const wchar_t* npcTxt = !st.TargetName.empty() ? st.TargetName.c_str() : S.SelectNpc;
+                uint32_t npcCol       = !st.TargetName.empty() ? kTextOn : kTextNote;
+                DrawTextBox(npcTxt, kPanelPad + 2, y, kExpandedW - kPanelPad, y + 22, g_cv.fontSmall, npcCol,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                y += 22;
+            }
+            DrawSpinnerRow(y, kPanelPad, kExpandedW, S.Viewpoint,  st.AngleText.c_str(),    "angle");     y += kRowH;
+            DrawSpinnerRow(y, kPanelPad, kExpandedW, S.Distance,   st.DistanceText.c_str(), "distance");  y += kRowH;
+            DrawSpinnerRow(y, kPanelPad, kExpandedW, S.Elevation,  st.HeightText.c_str(),   "height");    y += kRowH;
+            DrawSpinnerRow(y, kPanelPad, kExpandedW, S.OrbitSpeed, st.SpinText.c_str(),     "spin");      y += kRowH;
+        }
+        DrawSpinnerRow(y, kPanelPad, kExpandedW, S.Smoothing, st.SmoothText.c_str(), "smoothing");
+        y += kRowH;
+    }
+
+    DrawToggleRow(y, kPanelPad, kExpandedW, S.ShipLights, st.Lights, "lights");
+    return y + kRowH;
+}
+
+int RenderAudioTab(int y, const video_mode::UiState& st, const i18n::Strings& S)
+{
+    DrawToggleRow(y, kPanelPad, kExpandedW, S.OwnShipSounds, st.Sound,   "sound");   y += kRowH;
+    DrawToggleRow(y, kPanelPad, kExpandedW, S.NpcChatter,    st.Chatter, "chatter"); y += kRowH;
+    DrawTextBox(S.Soundtrack, kPanelPad + 2, y + 4, kExpandedW - kPanelPad, y + 24, g_cv.fontSmall, kTextSubtitle,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    y += 24;
+    DrawButton(kPanelPad, y, kExpandedW - kPanelPad, y + 28, st.SongTitle.c_str(), g_cv.fontNormal,
+               kColTabSelected, kTextSelected, "picker", 1, 0,
+               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    return y + 34;
+}
+
+int RenderFlightTab(int y, const video_mode::UiState& st, const i18n::Strings& S)
+{
+    bool locked = !st.SinglePlayer;
+    if (locked)
+    {
+        DrawTextBox(S.LockedMp, kPanelPad + 2, y, kExpandedW - kPanelPad, y + 22, g_cv.fontSmall, kTextNote,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        y += 22;
+    }
+    DrawSpinnerRow(y, kPanelPad, kExpandedW, S.CruiseSpeed,    st.SpeedText.c_str(),    "speed",    locked); y += kRowH;
+    DrawSpinnerRow(y, kPanelPad, kExpandedW, S.TurnRate,       st.RateText.c_str(),     "rate",     locked); y += kRowH;
+    DrawSpinnerRow(y, kPanelPad, kExpandedW, S.SideStrafe,     st.SideText.c_str(),     "side",     locked); y += kRowH;
+    DrawSpinnerRow(y, kPanelPad, kExpandedW, S.VerticalStrafe, st.VerticalText.c_str(), "vertical", locked); y += kRowH;
+    DrawToggleRow (y, kPanelPad, kExpandedW, S.NpcStealth,     st.Hidden,               "hidden",   locked); y += kRowH;
+    DrawToggleRow (y, kPanelPad, kExpandedW, S.GhostMode,      st.Ghost,                "ghost",    locked); y += kRowH;
+    DrawToggleRow (y, kPanelPad, kExpandedW, S.GodMode,        st.God,                  "god",      locked); y += kRowH;
+    return y;
+}
+
+// Compute layout height, build hitboxes, and rasterize the active overlay into g_cv.pixels
 void RebuildPanel()
 {
     EnsureFonts();
@@ -367,18 +593,7 @@ void RebuildPanel()
 
     if (video_mode::Recording())
     {
-        g_isExitOnly = true;
-        g_panelX = 24;
-        g_panelY = 44;
-        g_panelW = 38;
-        g_panelH = 36;
-        g_cv.width = g_panelW;
-        g_cv.height = g_panelH;
-        g_cv.pixels.assign(static_cast<size_t>(g_panelW * g_panelH), kColBgCompact);
-        EnsureGdiSurface(g_panelW, g_panelH);
-        StrokeRect(0, 0, g_panelW, g_panelH, kColBorder);
-        StrokeRect(1, 1, g_panelW - 1, g_panelH - 1, kColBorderInner);
-        DrawButton(2, 2, g_panelW - 2, g_panelH - 2, L"X", g_cv.fontExit, 0, kTextExit, "stop");
+        RenderExitButton();
         return;
     }
 
@@ -388,158 +603,43 @@ void RebuildPanel()
 
     if (!st.PanelOpen)
     {
-        g_panelW = 112;
-        g_panelH = 62;
-        g_panelX = std::clamp(g_savedX, 0, std::max(0, surfW - g_panelW));
-        g_panelY = std::clamp(g_savedY, 0, std::max(0, surfH - g_panelH));
-
-        g_cv.width = g_panelW;
-        g_cv.height = g_panelH;
-        g_cv.pixels.assign(static_cast<size_t>(g_panelW * g_panelH), kColBgCompact);
-        EnsureGdiSurface(g_panelW, g_panelH);
-
-        StrokeRect(0, 0, g_panelW, g_panelH, kColBorder);
-        StrokeRect(1, 1, g_panelW - 1, g_panelH - 1, kColBorderInner);
-
-        DrawButton(6, 6, g_panelW - 6, 32, S.Video, g_cv.fontHeading, 0, kTextHeading, "start");
-        FillRectSolid(8, 33, g_panelW - 8, 34, kColDivider);
-        DrawButton(6, 35, g_panelW - 6, g_panelH - 5, S.Settings, g_cv.fontSmall, 0, kTextMuted, "panel");
+        RenderCompactCard(surfW, surfH, S);
         return;
     }
 
-    // Expanded settings panel
-    constexpr int kW   = 312;
-    constexpr int kPad = 14;
-    constexpr int kRow = 30;
+    int h = ComputeExpandedHeight(st);
+    g_panelX = std::clamp(g_savedX, 0, std::max(0, surfW - kExpandedW));
+    g_panelY = std::clamp(g_savedY, 0, std::max(0, surfH - h));
+    BeginPanelCanvas(kExpandedW, h, kColBgPanel);
 
-    // Pre-calculate exact content height
-    int h = 10 + 32; // top padding + title bar
-    if (st.HelpOpen)
-    {
-        h += 288 + 28 + 14;
-    }
-    else if (st.PickerOpen)
-    {
-        const auto& tracks = soundtrack::Tracks();
-        int rowsOnPage = std::min(8, std::max(0, static_cast<int>(tracks.size()) - st.Page * 8));
-        h += kRow + 26 + rowsOnPage * 26 + 10 + 30 + 12;
-    }
-    else
-    {
-        h += 28 + 8; // tabs
-        if (st.Tab == video_mode::TabCamera)
-        {
-            h += kRow; // Keep cockpit checkbox
-            if (!st.Natural)
-            {
-                h += kRow; // Camera mode
-                if (st.Mode != video_mode::PilotView)
-                {
-                    if (st.Mode == video_mode::NpcView) h += 22; // NPC name/note
-                    h += kRow * 4; // Angle, Distance, Height, Spin
-                }
-                h += kRow; // Smoothing
-            }
-            h += kRow; // Ship lights
-        }
-        else if (st.Tab == video_mode::TabAudio)
-        {
-            h += kRow * 2 + 24 + 28 + 6;
-        }
-        else // TabFlight
-        {
-            if (!st.SinglePlayer) h += 22;
-            h += kRow * 7;
-        }
-        if (st.NpcLost) h += 22;
-        h += 10 + 30 + 20 + 10; // launch button + Esc hint + bottom pad
-    }
-
-    g_panelW = kW;
-    g_panelH = h;
-    g_panelX = std::clamp(g_savedX, 0, std::max(0, surfW - g_panelW));
-    g_panelY = std::clamp(g_savedY, 0, std::max(0, surfH - g_panelH));
-
-    g_cv.width = g_panelW;
-    g_cv.height = g_panelH;
-    g_cv.pixels.assign(static_cast<size_t>(g_panelW * g_panelH), kColBgPanel);
-    EnsureGdiSurface(g_panelW, g_panelH);
-
-    StrokeRect(0, 0, g_panelW, g_panelH, kColBorder);
-    StrokeRect(1, 1, g_panelW - 1, g_panelH - 1, kColBorderInner);
-
-    // Title bar (draggable on the left area)
+    // Title bar (left portion acts as drag handle)
     int y = 10;
-    AddHit(kPad, y, kW - kPad - 134, y + 24, "", 1, 0, true, false);
-    DrawTextBox(S.Video, kPad, y, kW - kPad - 134, y + 24, g_cv.fontHeading, kTextHeading,
+    AddHit(kPanelPad, y, kExpandedW - kPanelPad - 134, y + 24, "", 1, 0, true, false);
+    DrawTextBox(S.Video, kPanelPad, y, kExpandedW - kPanelPad - 134, y + 24, g_cv.fontHeading, kTextHeading,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     if (!st.HelpOpen && !st.PickerOpen)
-    {
-        DrawButton(kW - kPad - 132, y, kW - kPad - 52, y + 24, S.Reset, g_cv.fontSmall, 0, kTextMuted, "reset");
-    }
-    DrawButton(kW - kPad - 48, y + 1, kW - kPad - 26, y + 23, L"?", g_cv.fontNormal, kColQuestionBg, kTextSelected, "help");
-    DrawButton(kW - kPad - 22, y + 1, kW - kPad, y + 23, L"\u2014", g_cv.fontNormal, 0, kTextHeading, "panel");
-
+        DrawButton(kExpandedW - kPanelPad - 132, y, kExpandedW - kPanelPad - 52, y + 24, S.Reset, g_cv.fontSmall, 0, kTextMuted, "reset");
+    DrawButton(kExpandedW - kPanelPad - 48, y + 1, kExpandedW - kPanelPad - 26, y + 23, L"?", g_cv.fontNormal, kColQuestionBg, kTextSelected, "help");
+    DrawButton(kExpandedW - kPanelPad - 22, y + 1, kExpandedW - kPanelPad, y + 23, L"\u2014", g_cv.fontNormal, 0, kTextHeading, "panel");
     y += 32;
 
     if (st.HelpOpen)
     {
-        auto drawBlock = [&](const wchar_t* head, const wchar_t* t1, const wchar_t* t2)
-        {
-            DrawTextBox(head, kPad, y, kW - kPad, y + 20, g_cv.fontHeading, kTextSubtitle, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            y += 22;
-            DrawTextBox(t1, kPad, y, kW - kPad, y + 36, g_cv.fontSmall, kTextBody, DT_LEFT | DT_WORDBREAK);
-            y += 36;
-            DrawTextBox(t2, kPad, y, kW - kPad, y + 36, g_cv.fontSmall, kTextBody, DT_LEFT | DT_WORDBREAK);
-            y += 38;
-        };
-        drawBlock(S.HelpCamHead, S.HelpCam1, S.HelpCam2);
-        drawBlock(S.HelpCruiseHead, S.HelpCruise1, S.HelpCruise2);
-        drawBlock(S.HelpSoundHead, S.HelpSound1, S.HelpSound2);
-        DrawButton(kPad, y, kW - kPad, y + 28, S.Back, g_cv.fontHeading, kColLaunch, kTextLaunch, "help");
+        RenderHelpView(y, S);
         return;
     }
-
     if (st.PickerOpen)
     {
-        DrawTextBox(S.Soundtrack, kPad, y, kW - kPad - 110, y + kRow, g_cv.fontHeading, kTextHeading,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        DrawButton(kW - kPad - 108, y + 2, kW - kPad - 86, y + kRow - 2, L"\u2039", g_cv.fontArrow, 0, kTextArrow, "page", -1);
-        DrawTextBox(st.PagesText.c_str(), kW - kPad - 86, y, kW - kPad - 22, y + kRow, g_cv.fontNormal, kTextHeading,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        DrawButton(kW - kPad - 22, y + 2, kW - kPad, y + kRow - 2, L"\u203A", g_cv.fontArrow, 0, kTextArrow, "page", 1);
-        FillRectSolid(kPad, y + kRow - 1, kW - kPad, y + kRow, kColDivider);
-        y += kRow;
-
-        DrawButton(kPad, y, kW - kPad, y + 25, S.SystemDefault, g_cv.fontNormal,
-                   st.Track == 0 ? kColTabSelected : 0, kTextOn, "track_default", 1, 0,
-                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        FillRectSolid(kPad, y + 25, kW - kPad, y + 26, kColDivider);
-        y += 26;
-
-        const auto& tracks = soundtrack::Tracks();
-        for (int i = 0; i < 8; ++i)
-        {
-            int idx = st.Page * 8 + i;
-            if (idx >= static_cast<int>(tracks.size())) break;
-            bool sel = (st.Track == idx + 1);
-            DrawButton(kPad, y, kW - kPad, y + 25, tracks[idx].Label.c_str(), g_cv.fontNormal,
-                       sel ? kColTabSelected : 0, sel ? kTextSelected : kTextBody, "track", 1, i,
-                       DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-            FillRectSolid(kPad, y + 25, kW - kPad, y + 26, kColDivider);
-            y += 26;
-        }
-        y += 10;
-        DrawButton(kPad, y, kW - kPad, y + 28, S.Back, g_cv.fontHeading, kColLaunch, kTextLaunch, "picker");
+        RenderSoundtrackPicker(y, st, S);
         return;
     }
 
-    // Tabs row
-    int tabW = (kW - kPad * 2 - 8) / 3;
+    // Tab selector row
+    int tabW = (kExpandedW - kPanelPad * 2 - 8) / 3;
     auto drawTab = [&](int slot, const wchar_t* label, const char* act, bool sel)
     {
-        int x0 = kPad + slot * (tabW + 4);
+        int x0 = kPanelPad + slot * (tabW + 4);
         DrawButton(x0, y, x0 + tabW, y + 26, label, g_cv.fontNormal,
                    sel ? kColTabSelected : kColTab, sel ? kTextSelected : kTextBody, act);
     };
@@ -548,102 +648,21 @@ void RebuildPanel()
     drawTab(2, S.TabFlight, "tab_flight", st.Tab == video_mode::TabFlight);
     y += 34;
 
-    if (st.Tab == video_mode::TabCamera)
-    {
-        // Checkbox row: Keep cockpit / ship without HUD
-        int chkId = AddHit(kPad, y + 2, kW - kPad, y + kRow - 2, "natural");
-        bool hov = IsHovered(chkId);
-        if (hov) FillRectArgb(kPad, y + 2, kW - kPad, y + kRow - 2, kColHover);
-        int bx0 = kPad + 2, by0 = y + 7, bx1 = bx0 + 16, by1 = by0 + 16;
-        if (st.Natural) FillRectArgb(bx0, by0, bx1, by1, kColTabSelected);
-        StrokeRect(bx0, by0, bx1, by1, kColCheckBorder);
-        if (st.Natural)
-            DrawTextBox(L"X", bx0, by0 - 1, bx1, by1, g_cv.fontSmall, kTextOn, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        DrawTextBox(S.KeepCockpit, bx1 + 8, y, kW - kPad, y + kRow, g_cv.fontNormal,
-                    hov ? kTextHover : kTextBody, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        FillRectSolid(kPad, y + kRow - 1, kW - kPad, y + kRow, kColDivider);
-        y += kRow;
-
-        if (!st.Natural)
-        {
-            // Camera mode row
-            int modeId = AddHit(kPad, y + 1, kW - kPad, y + kRow - 1, "follow");
-            bool mHov = IsHovered(modeId);
-            if (mHov) FillRectArgb(kPad, y + 1, kW - kPad, y + kRow - 1, kColHover);
-            const wchar_t* mTxt = (st.Mode == video_mode::ChaseView) ? S.ModeChase :
-                                  (st.Mode == video_mode::NpcView)   ? S.ModeNpc   : S.ModePilot;
-            uint32_t mCol = mHov ? kTextHover : (st.Mode != video_mode::PilotView ? kTextOn : kTextHeading);
-            DrawTextBox(S.CameraMode, kPad + 2, y, kW - kPad - 130, y + kRow, g_cv.fontNormal,
-                        mHov ? kTextHover : kTextBody, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            DrawTextBox(mTxt, kW - kPad - 130, y, kW - kPad - 4, y + kRow, g_cv.fontNormal, mCol,
-                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-            FillRectSolid(kPad, y + kRow - 1, kW - kPad, y + kRow, kColDivider);
-            y += kRow;
-
-            if (st.Mode != video_mode::PilotView)
-            {
-                if (st.Mode == video_mode::NpcView)
-                {
-                    if (!st.TargetName.empty())
-                        DrawTextBox(st.TargetName.c_str(), kPad + 2, y, kW - kPad, y + 22, g_cv.fontSmall, kTextOn,
-                                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-                    else
-                        DrawTextBox(S.SelectNpc, kPad + 2, y, kW - kPad, y + 22, g_cv.fontSmall, kTextNote,
-                                    DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-                    y += 22;
-                }
-                DrawSpinnerRow(y, kPad, kW, S.Viewpoint,  st.AngleText.c_str(),    "angle");     y += kRow;
-                DrawSpinnerRow(y, kPad, kW, S.Distance,   st.DistanceText.c_str(), "distance");  y += kRow;
-                DrawSpinnerRow(y, kPad, kW, S.Elevation,  st.HeightText.c_str(),   "height");    y += kRow;
-                DrawSpinnerRow(y, kPad, kW, S.OrbitSpeed, st.SpinText.c_str(),     "spin");      y += kRow;
-            }
-            DrawSpinnerRow(y, kPad, kW, S.Smoothing, st.SmoothText.c_str(), "smoothing");
-            y += kRow;
-        }
-        DrawToggleRow(y, kPad, kW, S.ShipLights, st.Lights, "lights");
-        y += kRow;
-    }
-    else if (st.Tab == video_mode::TabAudio)
-    {
-        DrawToggleRow(y, kPad, kW, S.OwnShipSounds, st.Sound,   "sound");   y += kRow;
-        DrawToggleRow(y, kPad, kW, S.NpcChatter,    st.Chatter, "chatter"); y += kRow;
-        DrawTextBox(S.Soundtrack, kPad + 2, y + 4, kW - kPad, y + 24, g_cv.fontSmall, kTextSubtitle,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        y += 24;
-        DrawButton(kPad, y, kW - kPad, y + 28, st.SongTitle.c_str(), g_cv.fontNormal,
-                   kColTabSelected, kTextSelected, "picker", 1, 0,
-                   DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        y += 34;
-    }
-    else // TabFlight
-    {
-        bool locked = !st.SinglePlayer;
-        if (locked)
-        {
-            DrawTextBox(S.LockedMp, kPad + 2, y, kW - kPad, y + 22, g_cv.fontSmall, kTextNote,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            y += 22;
-        }
-        DrawSpinnerRow(y, kPad, kW, S.CruiseSpeed,    st.SpeedText.c_str(),    "speed",    locked); y += kRow;
-        DrawSpinnerRow(y, kPad, kW, S.TurnRate,       st.RateText.c_str(),     "rate",     locked); y += kRow;
-        DrawSpinnerRow(y, kPad, kW, S.SideStrafe,     st.SideText.c_str(),     "side",     locked); y += kRow;
-        DrawSpinnerRow(y, kPad, kW, S.VerticalStrafe, st.VerticalText.c_str(), "vertical", locked); y += kRow;
-        DrawToggleRow (y, kPad, kW, S.NpcStealth,     st.Hidden,               "hidden",   locked); y += kRow;
-        DrawToggleRow (y, kPad, kW, S.GhostMode,      st.Ghost,                "ghost",    locked); y += kRow;
-        DrawToggleRow (y, kPad, kW, S.GodMode,        st.God,                  "god",      locked); y += kRow;
-    }
+    if (st.Tab == video_mode::TabCamera)      y = RenderCameraTab(y, st, S);
+    else if (st.Tab == video_mode::TabAudio)  y = RenderAudioTab(y, st, S);
+    else                                      y = RenderFlightTab(y, st, S);
 
     if (st.NpcLost)
     {
-        DrawTextBox(S.NpcLost, kPad + 2, y, kW - kPad, y + 22, g_cv.fontSmall, kTextNote,
+        DrawTextBox(S.NpcLost, kPanelPad + 2, y, kExpandedW - kPanelPad, y + 22, g_cv.fontSmall, kTextNote,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         y += 22;
     }
 
     y += 8;
-    DrawButton(kPad, y, kW - kPad, y + 30, S.StartVideo, g_cv.fontHeading, kColLaunch, kTextLaunch, "start");
+    DrawButton(kPanelPad, y, kExpandedW - kPanelPad, y + 30, S.StartVideo, g_cv.fontHeading, kColLaunch, kTextLaunch, "start");
     y += 34;
-    DrawTextBox(S.EscToExit, kPad, y, kW - kPad, y + 18, g_cv.fontSmall, kTextMuted,
+    DrawTextBox(S.EscToExit, kPanelPad, y, kExpandedW - kPanelPad, y + 18, g_cv.fontSmall, kTextMuted,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 }
 
@@ -699,6 +718,41 @@ bool PointInPanel(int sx, int sy)
 {
     return g_visibleNow && sx >= g_panelX && sx < g_panelX + g_panelW &&
            sy >= g_panelY && sy < g_panelY + g_panelH;
+}
+
+void SetupOverlayRenderStates(flvm_d3d8::IDirect3DDevice8* dev)
+{
+    flvm_d3d8::Dev_SetPixelShader(dev, 0);
+    flvm_d3d8::Dev_SetVertexShader(dev, kVertexFvf);
+    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_ZENABLE, FALSE);
+    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_ZWRITEENABLE, FALSE);
+    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_CULLMODE, flvm_d3d8::D3DCULL_NONE);
+    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_LIGHTING, FALSE);
+    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_FOGENABLE, FALSE);
+    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_STENCILENABLE, FALSE);
+    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_ALPHATESTENABLE, FALSE);
+    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_ALPHABLENDENABLE, TRUE);
+    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_SRCBLEND, flvm_d3d8::D3DBLEND_SRCALPHA);
+    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_DESTBLEND, flvm_d3d8::D3DBLEND_INVSRCALPHA);
+    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_FILLMODE, flvm_d3d8::D3DFILL_SOLID);
+    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_CLIPPING, FALSE);
+    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_COLORWRITEENABLE, 0x0F);
+
+    flvm_d3d8::Dev_SetTexture(dev, 0, g_cv.texture);
+    flvm_d3d8::Dev_SetTexture(dev, 1, nullptr);
+    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_COLOROP, flvm_d3d8::D3DTOP_SELECTARG1);
+    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_COLORARG1, flvm_d3d8::D3DTA_TEXTURE);
+    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_ALPHAOP, flvm_d3d8::D3DTOP_SELECTARG1);
+    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_ALPHAARG1, flvm_d3d8::D3DTA_TEXTURE);
+    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_TEXCOORDINDEX, 0);
+    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_TEXTURETRANSFORMFLAGS, flvm_d3d8::D3DTTFF_DISABLE);
+    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_MINFILTER, flvm_d3d8::D3DTEXF_POINT);
+    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_MAGFILTER, flvm_d3d8::D3DTEXF_POINT);
+    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_MIPFILTER, flvm_d3d8::D3DTEXF_NONE);
+    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_ADDRESSU, flvm_d3d8::D3DTADDRESS_CLAMP);
+    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_ADDRESSV, flvm_d3d8::D3DTADDRESS_CLAMP);
+    flvm_d3d8::Dev_SetTextureStageState(dev, 1, flvm_d3d8::D3DTSS_COLOROP, flvm_d3d8::D3DTOP_DISABLE);
+    flvm_d3d8::Dev_SetTextureStageState(dev, 1, flvm_d3d8::D3DTSS_ALPHAOP, flvm_d3d8::D3DTOP_DISABLE);
 }
 
 } // namespace
@@ -810,37 +864,7 @@ void Render(flvm_d3d8::IDirect3DDevice8* dev)
         flvm_d3d8::Dev_SetViewport(dev, &vp);
     }
 
-    flvm_d3d8::Dev_SetPixelShader(dev, 0);
-    flvm_d3d8::Dev_SetVertexShader(dev, kVertexFvf);
-    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_ZENABLE, FALSE);
-    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_ZWRITEENABLE, FALSE);
-    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_CULLMODE, flvm_d3d8::D3DCULL_NONE);
-    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_LIGHTING, FALSE);
-    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_FOGENABLE, FALSE);
-    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_STENCILENABLE, FALSE);
-    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_ALPHATESTENABLE, FALSE);
-    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_ALPHABLENDENABLE, TRUE);
-    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_SRCBLEND, flvm_d3d8::D3DBLEND_SRCALPHA);
-    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_DESTBLEND, flvm_d3d8::D3DBLEND_INVSRCALPHA);
-    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_FILLMODE, flvm_d3d8::D3DFILL_SOLID);
-    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_CLIPPING, FALSE);
-    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_COLORWRITEENABLE, 0x0F);
-
-    flvm_d3d8::Dev_SetTexture(dev, 0, g_cv.texture);
-    flvm_d3d8::Dev_SetTexture(dev, 1, nullptr);
-    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_COLOROP, flvm_d3d8::D3DTOP_SELECTARG1);
-    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_COLORARG1, flvm_d3d8::D3DTA_TEXTURE);
-    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_ALPHAOP, flvm_d3d8::D3DTOP_SELECTARG1);
-    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_ALPHAARG1, flvm_d3d8::D3DTA_TEXTURE);
-    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_TEXCOORDINDEX, 0);
-    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_TEXTURETRANSFORMFLAGS, flvm_d3d8::D3DTTFF_DISABLE);
-    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_MINFILTER, flvm_d3d8::D3DTEXF_POINT);
-    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_MAGFILTER, flvm_d3d8::D3DTEXF_POINT);
-    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_MIPFILTER, flvm_d3d8::D3DTEXF_NONE);
-    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_ADDRESSU, flvm_d3d8::D3DTADDRESS_CLAMP);
-    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_ADDRESSV, flvm_d3d8::D3DTADDRESS_CLAMP);
-    flvm_d3d8::Dev_SetTextureStageState(dev, 1, flvm_d3d8::D3DTSS_COLOROP, flvm_d3d8::D3DTOP_DISABLE);
-    flvm_d3d8::Dev_SetTextureStageState(dev, 1, flvm_d3d8::D3DTSS_ALPHAOP, flvm_d3d8::D3DTOP_DISABLE);
+    SetupOverlayRenderStates(dev);
 
     float x0 = static_cast<float>(g_panelX) - 0.5f;
     float y0 = static_cast<float>(g_panelY) - 0.5f;
@@ -919,6 +943,41 @@ bool HandleMouseWheel(int notches)
         g_dirty = true;
     }
     return true;
+}
+
+void SetupOverlayRenderStates(flvm_d3d8::IDirect3DDevice8* dev)
+{
+    flvm_d3d8::Dev_SetPixelShader(dev, 0);
+    flvm_d3d8::Dev_SetVertexShader(dev, kVertexFvf);
+    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_ZENABLE, FALSE);
+    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_ZWRITEENABLE, FALSE);
+    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_CULLMODE, flvm_d3d8::D3DCULL_NONE);
+    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_LIGHTING, FALSE);
+    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_FOGENABLE, FALSE);
+    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_STENCILENABLE, FALSE);
+    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_ALPHATESTENABLE, FALSE);
+    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_ALPHABLENDENABLE, TRUE);
+    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_SRCBLEND, flvm_d3d8::D3DBLEND_SRCALPHA);
+    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_DESTBLEND, flvm_d3d8::D3DBLEND_INVSRCALPHA);
+    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_FILLMODE, flvm_d3d8::D3DFILL_SOLID);
+    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_CLIPPING, FALSE);
+    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_COLORWRITEENABLE, 0x0F);
+
+    flvm_d3d8::Dev_SetTexture(dev, 0, g_cv.texture);
+    flvm_d3d8::Dev_SetTexture(dev, 1, nullptr);
+    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_COLOROP, flvm_d3d8::D3DTOP_SELECTARG1);
+    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_COLORARG1, flvm_d3d8::D3DTA_TEXTURE);
+    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_ALPHAOP, flvm_d3d8::D3DTOP_SELECTARG1);
+    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_ALPHAARG1, flvm_d3d8::D3DTA_TEXTURE);
+    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_TEXCOORDINDEX, 0);
+    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_TEXTURETRANSFORMFLAGS, flvm_d3d8::D3DTTFF_DISABLE);
+    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_MINFILTER, flvm_d3d8::D3DTEXF_POINT);
+    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_MAGFILTER, flvm_d3d8::D3DTEXF_POINT);
+    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_MIPFILTER, flvm_d3d8::D3DTEXF_NONE);
+    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_ADDRESSU, flvm_d3d8::D3DTADDRESS_CLAMP);
+    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_ADDRESSV, flvm_d3d8::D3DTADDRESS_CLAMP);
+    flvm_d3d8::Dev_SetTextureStageState(dev, 1, flvm_d3d8::D3DTSS_COLOROP, flvm_d3d8::D3DTOP_DISABLE);
+    flvm_d3d8::Dev_SetTextureStageState(dev, 1, flvm_d3d8::D3DTSS_ALPHAOP, flvm_d3d8::D3DTOP_DISABLE);
 }
 
 } // namespace overlay_ui

@@ -73,6 +73,7 @@ void Init();
 void Shutdown();
 
 void OnSpaceFrame(float dt);
+void OnRenderTick();
 void RestoreCamera();
 void Stop();
 void Start();

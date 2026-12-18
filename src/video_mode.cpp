@@ -41,21 +41,22 @@ namespace
     fl::SpaceCamera* g_modifiedCam = nullptr;
 
     // Flight control state (Singleplayer only)
-    void*    g_subject            = nullptr;
-    unsigned g_shipId             = 0;
+    std::atomic<void*>    g_subject{nullptr};
+    std::atomic<unsigned> g_shipId{0};
     bool     g_disabledCollisions = false;
     bool     g_protectedByUs      = false;
     bool     g_startedCruise      = false;
     float    g_priorThrottle      = 0.f;
 
-    // Active physics multipliers (read by Common.dll hooks)
-    void*    g_physSubject = nullptr;
-    unsigned g_physShipId  = 0;
-    float    g_physCruise  = 0.f;
-    float    g_physTurn    = 1.f;
-    float    g_physSide    = 1.f;
-    float    g_physVert    = 1.f;
-    bool     g_npcStealth  = false;
+    // Active physics multipliers (read by Common.dll hooks across client/server threads)
+    std::atomic<const void*> g_physSubject{nullptr};
+    std::atomic<float>       g_physCruise{0.f};
+    std::atomic<float>       g_physTurn{1.f};
+    std::atomic<float>       g_physSide{1.f};
+    std::atomic<float>       g_physVert{1.f};
+    std::atomic<bool>        g_npcStealth{false};
+
+    DWORD g_lastSpaceTick = 0;
 
     // Audio mute (read from audio thread)
     std::atomic<long> g_silentInstance{-1};
@@ -317,22 +318,21 @@ namespace
 
     void ApplyPhysicsSettings()
     {
-        if (!g_subject || !IsSinglePlayer())
+        void* subj = g_subject.load(std::memory_order_relaxed);
+        if (!subj || !IsSinglePlayer())
         {
-            g_physSubject = nullptr;
-            g_physShipId  = 0;
-            g_physCruise  = 0.f;
-            g_physTurn    = 1.f;
-            g_physSide    = 1.f;
-            g_physVert    = 1.f;
+            g_physSubject.store(nullptr, std::memory_order_release);
+            g_physCruise.store(0.f, std::memory_order_relaxed);
+            g_physTurn.store(1.f, std::memory_order_relaxed);
+            g_physSide.store(1.f, std::memory_order_relaxed);
+            g_physVert.store(1.f, std::memory_order_relaxed);
             return;
         }
-        g_physSubject = g_subject;
-        g_physShipId  = g_shipId;
-        g_physCruise  = static_cast<float>(g_ui.Speed);
-        g_physTurn    = kRates[g_ui.Rate] * 0.01f;
-        g_physSide    = kStrength[g_ui.Side] * 0.01f;
-        g_physVert    = kStrength[g_ui.Vertical] * 0.01f;
+        g_physCruise.store(static_cast<float>(g_ui.Speed), std::memory_order_relaxed);
+        g_physTurn.store(kRates[g_ui.Rate] * 0.01f, std::memory_order_relaxed);
+        g_physSide.store(kStrength[g_ui.Side] * 0.01f, std::memory_order_relaxed);
+        g_physVert.store(kStrength[g_ui.Vertical] * 0.01f, std::memory_order_relaxed);
+        g_physSubject.store(subj, std::memory_order_release);
 
         if (g_ui.Speed > 0 && !fl::GetPlayerEngineCruiseActive())
         {
@@ -561,31 +561,32 @@ void Stop()
 {
     RestoreCamera();
     UpdateLights(nullptr);
-    g_npcStealth = false;
+    g_npcStealth.store(false, std::memory_order_release);
     g_silentInstance.store(-1, std::memory_order_relaxed);
 
     if (g_focusInit && g_focus.Target && fl::g_api.BaseWatcher_Set)
         fl::g_api.BaseWatcher_Set(&g_focus, nullptr);
 
-    if (g_subject)
+    void* subj = g_subject.load(std::memory_order_relaxed);
+    unsigned sid = g_shipId.load(std::memory_order_relaxed);
+    if (subj)
     {
-        g_physSubject = nullptr;
-        g_physShipId  = 0;
-        g_physCruise  = 0.f;
-        g_physTurn    = 1.f;
-        g_physSide    = 1.f;
-        g_physVert    = 1.f;
+        g_physSubject.store(nullptr, std::memory_order_release);
+        g_physCruise.store(0.f, std::memory_order_relaxed);
+        g_physTurn.store(1.f, std::memory_order_relaxed);
+        g_physSide.store(1.f, std::memory_order_relaxed);
+        g_physVert.store(1.f, std::memory_order_relaxed);
 
-        SetGodMode(g_shipId, false);
+        SetGodMode(sid, false);
 
         void* curShip = fl::GetPlayerShipObject();
-        if (g_subject == curShip && g_shipId == ShipIdOf(g_subject))
+        if (subj == curShip && sid == ShipIdOf(subj))
         {
-            bool tradelane = fl::g_api.CShip_IsUsingTradelane && fl::g_api.CShip_IsUsingTradelane(g_subject);
-            if (g_disabledCollisions && BodyPtrOf(g_subject) && !fl::IsDockingCameraCurrent() && !tradelane)
+            bool tradelane = fl::g_api.CShip_IsUsingTradelane && fl::g_api.CShip_IsUsingTradelane(subj);
+            if (g_disabledCollisions && BodyPtrOf(subj) && !fl::IsDockingCameraCurrent() && !tradelane)
             {
                 if (fl::g_api.CObject_EnableCollisionsR)
-                    fl::g_api.CObject_EnableCollisionsR(g_subject, true);
+                    fl::g_api.CObject_EnableCollisionsR(subj, true);
             }
             if (g_startedCruise && fl::GetPlayerEngineCruiseActive() && !fl::IsDockingCameraCurrent() && !tradelane)
             {
@@ -593,8 +594,8 @@ void Stop()
                 fl::SetPlayerThrottle(g_priorThrottle);
             }
         }
-        g_subject            = nullptr;
-        g_shipId             = 0;
+        g_subject.store(nullptr, std::memory_order_release);
+        g_shipId.store(0, std::memory_order_release);
         g_disabledCollisions = false;
         g_startedCruise      = false;
     }
@@ -646,17 +647,18 @@ void Start()
 
     if (IsSinglePlayer() && (g_ui.Speed || g_ui.Rate || g_ui.Side || g_ui.Vertical || g_ui.Ghost || g_ui.God || g_ui.Hidden))
     {
-        g_subject = ship;
-        g_shipId  = ShipIdOf(ship);
+        unsigned sid = ShipIdOf(ship);
+        g_subject.store(ship, std::memory_order_release);
+        g_shipId.store(sid, std::memory_order_release);
         if (g_ui.God)
-            SetGodMode(g_shipId, true);
+            SetGodMode(sid, true);
         if (g_ui.Hidden)
-            g_npcStealth = true;
+            g_npcStealth.store(true, std::memory_order_release);
         ApplyPhysicsSettings();
-        if (g_ui.Ghost && BodyPtrOf(g_subject) && fl::g_api.PhySys_GetCollisionState &&
-            fl::g_api.PhySys_GetCollisionState(g_subject) && fl::g_api.CObject_EnableCollisionsR)
+        if (g_ui.Ghost && BodyPtrOf(ship) && fl::g_api.PhySys_GetCollisionState &&
+            fl::g_api.PhySys_GetCollisionState(ship) && fl::g_api.CObject_EnableCollisionsR)
         {
-            fl::g_api.CObject_EnableCollisionsR(g_subject, false);
+            fl::g_api.CObject_EnableCollisionsR(ship, false);
             g_disabledCollisions = true;
         }
     }
@@ -682,8 +684,20 @@ void ToggleButtonVisible()
     ++g_uiVersion;
 }
 
+void OnRenderTick()
+{
+    if (!g_inFlight && !g_active) return;
+    DWORD now = GetTickCount();
+    if (!fl::GetPlayerShipObject() || (now - g_lastSpaceTick > 250))
+    {
+        if (g_active) Stop();
+        g_inFlight = false;
+    }
+}
+
 void OnSpaceFrame(float dt)
 {
+    g_lastSpaceTick = GetTickCount();
     fl::SpaceCamera* cam = fl::GetActiveSpaceCamera();
     void* playerShip     = fl::GetPlayerShipObject();
     bool validCam = cam && (cam == fl::GetFirstPersonCamera() ||
@@ -711,17 +725,19 @@ void OnSpaceFrame(float dt)
         SyncUiStrings();
     }
 
-    if (g_subject)
+    void* subj = g_subject.load(std::memory_order_relaxed);
+    unsigned sid = g_shipId.load(std::memory_order_relaxed);
+    if (subj)
     {
-        bool tradelane = fl::g_api.CShip_IsUsingTradelane && fl::g_api.CShip_IsUsingTradelane(g_subject);
-        if (!sp || g_subject != playerShip || g_shipId != ShipIdOf(g_subject) || tradelane || fl::IsDockingCameraCurrent())
+        bool tradelane = fl::g_api.CShip_IsUsingTradelane && fl::g_api.CShip_IsUsingTradelane(subj);
+        if (!sp || subj != playerShip || sid != ShipIdOf(subj) || tradelane || fl::IsDockingCameraCurrent())
         {
             Stop();
         }
-        else if (g_ui.Ghost && BodyPtrOf(g_subject) && fl::g_api.PhySys_GetCollisionState &&
-                 fl::g_api.PhySys_GetCollisionState(g_subject) && fl::g_api.CObject_EnableCollisionsR)
+        else if (g_ui.Ghost && BodyPtrOf(subj) && fl::g_api.PhySys_GetCollisionState &&
+                 fl::g_api.PhySys_GetCollisionState(subj) && fl::g_api.CObject_EnableCollisionsR)
         {
-            fl::g_api.CObject_EnableCollisionsR(g_subject, false);
+            fl::g_api.CObject_EnableCollisionsR(subj, false);
             g_disabledCollisions = true;
         }
     }
@@ -736,6 +752,10 @@ void OnSpaceFrame(float dt)
 
     if (g_active)
     {
+        // Guard against missed button-up after Alt+Tab
+        if (g_steering && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0)
+            g_steering = false;
+
         int mx = fl::GetCursorX();
         int my = fl::GetCursorY();
         bool reveal = !g_steering && mx >= 0 && my >= 0 && mx < 108 && my < 90;
@@ -789,7 +809,8 @@ bool HandleMouseWheel(int notches)
     if (!pilot) return false;
     if (fl::g_api.CShip_IsUsingTradelane && fl::g_api.CShip_IsUsingTradelane(pilot))
         return false;
-    if (g_subject && g_subject != pilot)
+    void* subj = g_subject.load(std::memory_order_relaxed);
+    if (subj && subj != pilot)
         return false;
 
     int step = (GetAsyncKeyState(VK_SHIFT) & 0x8000) ? 1 :
@@ -797,10 +818,10 @@ bool HandleMouseWheel(int notches)
     int cur = g_ui.Speed ? g_ui.Speed : 300;
     g_ui.Speed = std::clamp(cur + std::clamp(notches, -5000, 5000) * step, 1, 5000);
 
-    if (!g_subject)
+    if (!subj)
     {
-        g_subject = pilot;
-        g_shipId  = ShipIdOf(pilot);
+        g_subject.store(pilot, std::memory_order_release);
+        g_shipId.store(ShipIdOf(pilot), std::memory_order_release);
     }
     ApplyPhysicsSettings();
     SyncUiStrings();
@@ -830,34 +851,34 @@ bool ShouldMuteSoundSource(void* soundSource)
 
 bool ShouldHideFromAI(const void* eqObj)
 {
-    if (!g_npcStealth || !g_subject || !g_shipId || !eqObj)
+    if (!g_npcStealth.load(std::memory_order_acquire) || !eqObj)
         return false;
+    void* subj = g_subject.load(std::memory_order_acquire);
+    unsigned sid = g_shipId.load(std::memory_order_acquire);
+    if (!subj || !sid) return false;
     // Hide ONLY the singleplayer server-side twin (same object ID, different pointer from client ship)
-    return (eqObj != g_subject) && (ShipIdOf(eqObj) == g_shipId);
+    return (eqObj != subj) && (ShipIdOf(eqObj) == sid);
 }
 
 float CruiseTargetSpeed(const void* ship)
 {
-    if (!g_physSubject || !ship) return 0.f;
-    if (ship == g_physSubject || (g_physShipId && ShipIdOf(ship) == g_physShipId))
-        return g_physCruise;
-    return 0.f;
+    const void* subj = g_physSubject.load(std::memory_order_acquire);
+    if (!subj || ship != subj) return 0.f;
+    return g_physCruise.load(std::memory_order_relaxed);
 }
 
 float SteeringRateScale(const void* ship)
 {
-    if (!g_physSubject || !ship) return 1.f;
-    if (ship == g_physSubject || (g_physShipId && ShipIdOf(ship) == g_physShipId))
-        return g_physTurn;
-    return 1.f;
+    const void* subj = g_physSubject.load(std::memory_order_acquire);
+    if (!subj || ship != subj) return 1.f;
+    return g_physTurn.load(std::memory_order_relaxed);
 }
 
 float StrafeForceScale(const void* ship, bool vertical)
 {
-    if (!g_physSubject || !ship) return 1.f;
-    if (ship == g_physSubject || (g_physShipId && ShipIdOf(ship) == g_physShipId))
-        return vertical ? g_physVert : g_physSide;
-    return 1.f;
+    const void* subj = g_physSubject.load(std::memory_order_acquire);
+    if (!subj || ship != subj) return 1.f;
+    return vertical ? g_physVert.load(std::memory_order_relaxed) : g_physSide.load(std::memory_order_relaxed);
 }
 
 const UiState& GetUiState() { return g_ui; }

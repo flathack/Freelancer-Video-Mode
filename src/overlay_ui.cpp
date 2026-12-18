@@ -89,6 +89,8 @@ struct Canvas
 Canvas g_cv;
 std::vector<HitBox> g_hits;
 
+int      g_savedX        = 16;
+int      g_savedY        = 84;
 int      g_panelX        = 16;
 int      g_panelY        = 84;
 int      g_panelW        = 0;
@@ -388,8 +390,8 @@ void RebuildPanel()
     {
         g_panelW = 112;
         g_panelH = 62;
-        g_panelX = std::clamp(g_panelX, 0, std::max(0, surfW - g_panelW));
-        g_panelY = std::clamp(g_panelY, 0, std::max(0, surfH - g_panelH));
+        g_panelX = std::clamp(g_savedX, 0, std::max(0, surfW - g_panelW));
+        g_panelY = std::clamp(g_savedY, 0, std::max(0, surfH - g_panelH));
 
         g_cv.width = g_panelW;
         g_cv.height = g_panelH;
@@ -411,10 +413,10 @@ void RebuildPanel()
     constexpr int kRow = 30;
 
     // Pre-calculate exact content height
-    int h = 10 + 26 + 8; // top padding + title bar + gap
+    int h = 10 + 32; // top padding + title bar
     if (st.HelpOpen)
     {
-        h += 286 + 34;
+        h += 288 + 28 + 14;
     }
     else if (st.PickerOpen)
     {
@@ -455,8 +457,8 @@ void RebuildPanel()
 
     g_panelW = kW;
     g_panelH = h;
-    g_panelX = std::clamp(g_panelX, 0, std::max(0, surfW - g_panelW));
-    g_panelY = std::clamp(g_panelY, 0, std::max(0, surfH - g_panelH));
+    g_panelX = std::clamp(g_savedX, 0, std::max(0, surfW - g_panelW));
+    g_panelY = std::clamp(g_savedY, 0, std::max(0, surfH - g_panelH));
 
     g_cv.width = g_panelW;
     g_cv.height = g_panelH;
@@ -703,8 +705,8 @@ bool PointInPanel(int sx, int sy)
 
 void Init()
 {
-    g_panelX = config::g_cfg.PosX;
-    g_panelY = config::g_cfg.PosY;
+    g_savedX = g_panelX = config::g_cfg.PosX;
+    g_savedY = g_panelY = config::g_cfg.PosY;
     g_dirty  = true;
 }
 
@@ -750,10 +752,18 @@ void Render(flvm_d3d8::IDirect3DDevice8* dev)
 
     if (g_dragging && !rec)
     {
-        int surfW = std::max(640, fl::GetSurfaceWidth());
-        int surfH = std::max(480, fl::GetSurfaceHeight());
-        g_panelX = std::clamp(mx - g_dragOffsetX, 0, std::max(0, surfW - g_panelW));
-        g_panelY = std::clamp(my - g_dragOffsetY, 0, std::max(0, surfH - g_panelH));
+        if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0)
+        {
+            g_dragging = false;
+            config::SavePosition(g_savedX, g_savedY);
+        }
+        else
+        {
+            int surfW = std::max(640, fl::GetSurfaceWidth());
+            int surfH = std::max(480, fl::GetSurfaceHeight());
+            g_savedX = g_panelX = std::clamp(mx - g_dragOffsetX, 0, std::max(0, surfW - g_panelW));
+            g_savedY = g_panelY = std::clamp(my - g_dragOffsetY, 0, std::max(0, surfH - g_panelH));
+        }
     }
 
     uint32_t ver = video_mode::GetUiVersion();
@@ -762,11 +772,11 @@ void Render(flvm_d3d8::IDirect3DDevice8* dev)
         g_dirty = true;
         g_lastVersion = ver;
         g_lastExitMode = rec;
-    }
-
-    // Ensure hitboxes exist before hover testing
-    if (g_dirty && g_hits.empty())
+        g_hoveredIdx = -1;
+        g_lastHover = -2;
+        // Refresh panel geometry and hitboxes before testing hover on the new view
         RebuildPanel();
+    }
 
     g_hoveredIdx = g_dragging ? -1 : HitTest(mx, my);
     if (g_hoveredIdx != g_lastHover)
@@ -865,7 +875,7 @@ bool HandleMouseButton(int buttonIndex, bool isDown)
     if (g_dragging && buttonIndex == 0 && !isDown)
     {
         g_dragging = false;
-        config::SavePosition(g_panelX, g_panelY);
+        config::SavePosition(g_savedX, g_savedY);
         return true;
     }
 

@@ -13,7 +13,7 @@ namespace
     bool g_installed = false;
 }
 
-BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID)
+BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)
 {
     if (fdwReason == DLL_PROCESS_ATTACH)
     {
@@ -28,7 +28,9 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID)
     }
     else if (fdwReason == DLL_PROCESS_DETACH)
     {
-        if (g_installed)
+        // Only tear down hooks/COM objects on explicit FreeLibrary (lpvReserved == nullptr).
+        // During process termination, dependent DLLs (common.dll, d3d8.dll) may already be unmapped.
+        if (g_installed && lpvReserved == nullptr)
         {
             video_mode::Shutdown();
             fl_hooks::UninstallAll();

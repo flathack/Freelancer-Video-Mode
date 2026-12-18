@@ -5,6 +5,7 @@
 #include "config.h"
 
 #include <cstring>
+#include <mutex>
 #include <vector>
 
 namespace fl
@@ -217,7 +218,7 @@ HRESULT __stdcall Hook_CreateDevice(flvm_d3d8::IDirect3D8* d3d, UINT adapter, UI
     {
         g_device = *outDev;
         void** vt = *reinterpret_cast<void***>(g_device);
-        if (!g_origReset && vt[flvm_d3d8::kDevSlot_Reset] != reinterpret_cast<void*>(&Hook_Reset))
+        if (vt && vt[flvm_d3d8::kDevSlot_Reset] != reinterpret_cast<void*>(&Hook_Reset))
         {
             DWORD oldProt = 0;
             if (VirtualProtect(&vt[flvm_d3d8::kDevSlot_Reset], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt))
@@ -387,6 +388,7 @@ void __cdecl Hook_PostDrawScene()
 void __cdecl Hook_PreMouseFrameUpdate()
 {
     EnsureWndProcHooked();
+    video_mode::OnRenderTick();
     if (auto* dev = GetD3DDevice())
         overlay_ui::Render(dev);
     using Fn = void(__cdecl*)();
@@ -474,6 +476,8 @@ using SimCtrlFn = void(FL_THISCALL*)(void*, void*, void*);
 SimCtrlFn g_origEngineSimCtrl   = nullptr;
 SimCtrlFn g_origSteeringSimCtrl = nullptr;
 SimCtrlFn g_origStrafeSimCtrl   = nullptr;
+std::mutex g_cruiseMutex;
+std::mutex g_strafeMutex;
 
 void FL_THISCALL Hook_CEEngineSimCtrl(void* self, void* ev, void* cores)
 {
@@ -483,10 +487,17 @@ void FL_THISCALL Hook_CEEngineSimCtrl(void* self, void* ev, void* cores)
     float target = video_mode::CruiseTargetSpeed(owner);
     if (target > 0.0f && fl::g_api.pCruisingSpeed)
     {
+        std::lock_guard<std::mutex> lock(g_cruiseMutex);
         float saved = *fl::g_api.pCruisingSpeed;
         *fl::g_api.pCruisingSpeed = target;
         g_origEngineSimCtrl(self, ev, cores);
         *fl::g_api.pCruisingSpeed = saved;
+        return;
+    }
+    if (video_mode::Recording())
+    {
+        std::lock_guard<std::mutex> lock(g_cruiseMutex);
+        g_origEngineSimCtrl(self, ev, cores);
         return;
     }
     g_origEngineSimCtrl(self, ev, cores);
@@ -525,6 +536,7 @@ void FL_THISCALL Hook_CStrafeSimCtrl(void* self, void* ev, void* cores)
             void* arch = *reinterpret_cast<void**>(reinterpret_cast<char*>(owner) + fl::exe::kCObject_ArchOffset);
             if (arch)
             {
+                std::lock_guard<std::mutex> lock(g_strafeMutex);
                 float* strafeForce = reinterpret_cast<float*>(reinterpret_cast<char*>(arch) + fl::exe::kShipArch_StrafeForceOff);
                 float saved = *strafeForce;
                 *strafeForce = saved * scale;
@@ -533,6 +545,12 @@ void FL_THISCALL Hook_CStrafeSimCtrl(void* self, void* ev, void* cores)
                 return;
             }
         }
+    }
+    if (video_mode::Recording())
+    {
+        std::lock_guard<std::mutex> lock(g_strafeMutex);
+        g_origStrafeSimCtrl(self, ev, cores);
+        return;
     }
     g_origStrafeSimCtrl(self, ev, cores);
 }

@@ -29,7 +29,6 @@ bool CommonApi::Init()
     ok &= Resolve(hCommon, "?SinglePlayer@@YA_NXZ", SinglePlayer);
     ok &= Resolve(hCommon, "?CreateID@@YAIPBD@Z", CreateID);
     ok &= Resolve(hCommon, "?GetCollisionState@PhySys@@YA_NPBUCObject@@@Z", PhySys_GetCollisionState);
-    ok &= Resolve(hCommon, "?SetCollisionState@PhySys@@YAXPAUCObject@@_N@Z", PhySys_SetCollisionState);
     ok &= Resolve(hCommon, "?enable_collisions_r@CObject@@QAEX_N@Z", CObject_EnableCollisionsR);
     ok &= Resolve(hCommon, "?get_physical_radius_r@CSimple@@UBEMAAVVector@@@Z", CObject_GetPhysicalRadiusR);
     ok &= Resolve(hCommon, "?get_target@CShip@@QBEPAUIObjRW@@XZ", CShip_GetTarget);
@@ -420,14 +419,17 @@ void __cdecl Hook_PreMouseFrameUpdate()
 
 unsigned char __cdecl Hook_KeyMapRouteMouseEvent(void* record)
 {
-    int buttonIdx = *reinterpret_cast<int*>(reinterpret_cast<char*>(record) + 0x20);
-    bool isDown   = (*reinterpret_cast<unsigned char*>(reinterpret_cast<char*>(record) + 0x18)) != 0;
+    if (record)
+    {
+        int buttonIdx = *reinterpret_cast<int*>(reinterpret_cast<char*>(record) + 0x20);
+        bool isDown   = (*reinterpret_cast<unsigned char*>(reinterpret_cast<char*>(record) + 0x18)) != 0;
 
-    if (overlay_ui::HandleMouseButton(buttonIdx, isDown))
-        return 1;
+        if (overlay_ui::HandleMouseButton(buttonIdx, isDown))
+            return 1;
 
-    if (buttonIdx == 0 && video_mode::Recording())
-        video_mode::SteeringButton(isDown);
+        if (buttonIdx == 0 && video_mode::Recording())
+            video_mode::SteeringButton(isDown);
+    }
 
     using Fn = unsigned char(__cdecl*)(void*);
     return reinterpret_cast<Fn>(fl::exe::kKeyMapRouteMouseEvent)(record);
@@ -465,6 +467,7 @@ CommTickVoiceFn g_origCommTickVoice = nullptr;
 template <typename CallFn>
 bool CallWithOptionalChatterMute(void* commChannel, CallFn&& call)
 {
+    if (!commChannel) return call();
     auto* base = reinterpret_cast<char*>(commChannel);
     bool isPositional = (*reinterpret_cast<unsigned char*>(base + fl::exe::kComm_PositionalOffset)) != 0;
     if (!isPositional || !video_mode::MuteChatter())
@@ -752,12 +755,11 @@ void EnsureWndProcHooked()
 {
     HWND wnd = fl::GetGameWindow();
     if (!wnd || wnd == g_hookedWnd) return;
-    if (g_hookedWnd && g_origWndProc)
+    if (g_hookedWnd && g_origWndProc && IsWindow(g_hookedWnd))
         SetWindowLongPtrA(g_hookedWnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_origWndProc));
     g_origWndProc = reinterpret_cast<WNDPROC>(
         SetWindowLongPtrA(wnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&Hook_WndProc)));
-    if (g_origWndProc)
-        g_hookedWnd = wnd;
+    g_hookedWnd = g_origWndProc ? wnd : nullptr;
 }
 
 bool InstallAll()
@@ -878,6 +880,9 @@ bool InstallAll()
                                reinterpret_cast<const void*>(&Hook_CEqObjIsTargetable)));
     }
 
+    if (g_codePage && g_codeUsed > 0)
+        FlushInstructionCache(GetCurrentProcess(), g_codePage, g_codeUsed);
+
     return true;
 }
 
@@ -888,13 +893,17 @@ void UninstallAll()
 
     if (g_hookedWnd && g_origWndProc)
     {
-        SetWindowLongPtrA(g_hookedWnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_origWndProc));
+        if (IsWindow(g_hookedWnd))
+            SetWindowLongPtrA(g_hookedWnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_origWndProc));
         g_hookedWnd = nullptr;
         g_origWndProc = nullptr;
     }
 
     RestoreVTableSlot(g_resetSlot, reinterpret_cast<void*>(g_origReset));
     RestoreVTableSlot(g_createDevSlot, reinterpret_cast<void*>(g_origCreateDevice));
+    g_origReset = nullptr;
+    g_origCreateDevice = nullptr;
+    g_device = nullptr;
 
     for (auto it = g_patches.rbegin(); it != g_patches.rend(); ++it)
     {
@@ -904,6 +913,7 @@ void UninstallAll()
             std::memcpy(reinterpret_cast<void*>(it->Address), it->Original.data(), it->Original.size());
             DWORD dummy = 0;
             VirtualProtect(reinterpret_cast<void*>(it->Address), it->Original.size(), oldProt, &dummy);
+            FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(it->Address), it->Original.size());
         }
     }
     g_patches.clear();

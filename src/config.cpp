@@ -1,7 +1,3 @@
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
 #include "config.h"
 #include <algorithm>
 #include <cctype>
@@ -49,11 +45,14 @@ namespace
         if (s == "pause") return VK_PAUSE;
         if (s == "scroll" || s == "scrolllock") return VK_SCROLL;
 
-        char* end = nullptr;
-        int base = (s.size() > 2 && s[0] == '0' && s[1] == 'x') ? 16 : 10;
-        unsigned long num = std::strtoul(s.c_str(), &end, base);
-        if (end && *end == '\0' && num > 0 && num <= 0xFF)
-            return static_cast<unsigned>(num);
+        if (std::isdigit(static_cast<unsigned char>(s[0])))
+        {
+            char* end = nullptr;
+            int base = (s.size() > 2 && s[0] == '0' && s[1] == 'x') ? 16 : 10;
+            unsigned long num = std::strtoul(s.c_str(), &end, base);
+            if (end && *end == '\0' && num > 0 && num <= 0xFF)
+                return static_cast<unsigned>(num);
+        }
         return fallback;
     }
 }
@@ -78,26 +77,17 @@ void Init(HMODULE selfModule)
     }
 
     if (g_iniPath.empty())
-        g_iniPath = "VideoMode.ini";
+        g_iniPath = ".\\VideoMode.ini";
 
     char langBuf[32] = {};
     GetPrivateProfileStringA("VideoMode", "Language", "en", langBuf, sizeof(langBuf), g_iniPath.c_str());
     std::string lang = ToLower(langBuf);
     if (lang == "de" || lang == "german" || lang == "deutsch")
-    {
         g_cfg.Language = i18n::Lang::German;
-        g_cfg.LanguageAuto = false;
-    }
     else if (lang == "auto")
-    {
         g_cfg.Language = DetectSystemLang();
-        g_cfg.LanguageAuto = true;
-    }
     else
-    {
         g_cfg.Language = i18n::Lang::English;
-        g_cfg.LanguageAuto = false;
-    }
 
     g_cfg.PosX = GetPrivateProfileIntA("VideoMode", "PosX", 16, g_iniPath.c_str());
     g_cfg.PosY = GetPrivateProfileIntA("VideoMode", "PosY", 84, g_iniPath.c_str());

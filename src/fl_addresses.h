@@ -5,6 +5,9 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <cstdint>
 
@@ -171,7 +174,6 @@ struct CommonApi
     unsigned (__cdecl* CreateID)(const char*) = nullptr;
 
     bool (__cdecl* PhySys_GetCollisionState)(const void* obj) = nullptr;
-    void (__cdecl* PhySys_SetCollisionState)(void* obj, bool state) = nullptr;
 
     void (FL_THISCALL* CObject_EnableCollisionsR)(void* obj, bool enable) = nullptr;
     float (FL_THISCALL* CObject_GetPhysicalRadiusR)(const void* obj, Vec3& center) = nullptr;

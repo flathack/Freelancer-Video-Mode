@@ -21,6 +21,7 @@ set_target_properties(VideoMode PROPERTIES
     CXX_STANDARD_REQUIRED ON
 )
 
+target_compile_definitions(VideoMode PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(VideoMode PRIVATE user32 gdi32)
 
 if(MSVC)

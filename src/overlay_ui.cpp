@@ -83,6 +83,7 @@ struct Canvas
     HFONT fontArrow   = nullptr;
     HFONT fontExit    = nullptr;
 
+    flvm_d3d8::IDirect3DDevice8*  device  = nullptr;
     flvm_d3d8::IDirect3DTexture8* texture = nullptr;
 };
 
@@ -96,7 +97,6 @@ int      g_panelY        = 84;
 int      g_panelW        = 0;
 int      g_panelH        = 0;
 bool     g_visibleNow    = false;
-bool     g_isExitOnly    = false;
 int      g_hoveredIdx    = -1;
 uint32_t g_lastVersion   = 0;
 int      g_lastHover     = -2;
@@ -158,6 +158,7 @@ void EnsureGdiSurface(int w, int h)
     HDC screen = GetDC(nullptr);
     g_cv.memDC = CreateCompatibleDC(screen);
     ReleaseDC(nullptr, screen);
+    if (!g_cv.memDC) return;
 
     BITMAPINFO bmi{};
     bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
@@ -169,15 +170,18 @@ void EnsureGdiSurface(int w, int h)
 
     void* bits = nullptr;
     g_cv.dibBmp = CreateDIBSection(g_cv.memDC, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (g_cv.dibBmp && bits)
+    if (!g_cv.dibBmp || !bits)
     {
-        g_cv.oldBmp  = static_cast<HBITMAP>(SelectObject(g_cv.memDC, g_cv.dibBmp));
-        g_cv.gdiBits = static_cast<uint32_t*>(bits);
-        g_cv.gdiW    = nw;
-        g_cv.gdiH    = nh;
-        SetBkMode(g_cv.memDC, TRANSPARENT);
-        SetTextColor(g_cv.memDC, RGB(255, 255, 255));
+        DestroyGdi();
+        return;
     }
+
+    g_cv.oldBmp  = static_cast<HBITMAP>(SelectObject(g_cv.memDC, g_cv.dibBmp));
+    g_cv.gdiBits = static_cast<uint32_t*>(bits);
+    g_cv.gdiW    = nw;
+    g_cv.gdiH    = nh;
+    SetBkMode(g_cv.memDC, TRANSPARENT);
+    SetTextColor(g_cv.memDC, RGB(255, 255, 255));
 }
 
 void ReleaseTexture()
@@ -187,6 +191,7 @@ void ReleaseTexture()
         flvm_d3d8::Tex_Release(g_cv.texture);
         g_cv.texture = nullptr;
     }
+    g_cv.device = nullptr;
     g_cv.texW = g_cv.texH = 0;
 }
 
@@ -262,9 +267,10 @@ void DrawTextBox(const wchar_t* text, int x0, int y0, int x1, int y1,
     for (int y = ry0; y < ry1; ++y)
         std::memset(g_cv.gdiBits + y * g_cv.gdiW + rx0, 0, static_cast<size_t>(rx1 - rx0) * 4);
 
-    SelectObject(g_cv.memDC, font);
+    HGDIOBJ oldFont = SelectObject(g_cv.memDC, font);
     RECT rc{x0, y0, x1, y1};
     DrawTextW(g_cv.memDC, text, -1, &rc, flags | DT_NOPREFIX);
+    SelectObject(g_cv.memDC, oldFont);
     GdiFlush();
 
     uint32_t baseAlpha = (argb >> 24) & 0xFFu;
@@ -372,7 +378,7 @@ int ComputeExpandedHeight(const video_mode::UiState& st)
 {
     int h = 10 + 32; // top padding + title bar
     if (st.HelpOpen)
-        return h + 288 + 28 + 14;
+        return h + 324 + 28 + 14;
 
     if (st.PickerOpen)
     {
@@ -425,7 +431,6 @@ void BeginPanelCanvas(int width, int height, uint32_t bgColor)
 
 void RenderExitButton()
 {
-    g_isExitOnly = true;
     g_panelX = kExitBtnX;
     g_panelY = kExitBtnY;
     BeginPanelCanvas(kExitBtnW, kExitBtnH, kColBgCompact);
@@ -449,12 +454,12 @@ void RenderHelpView(int y, const i18n::Strings& S)
         DrawTextBox(head, kPanelPad, y, kExpandedW - kPanelPad, y + 20, g_cv.fontHeading, kTextSubtitle,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         y += 22;
-        DrawTextBox(t1, kPanelPad, y, kExpandedW - kPanelPad, y + 36, g_cv.fontSmall, kTextBody,
+        DrawTextBox(t1, kPanelPad, y, kExpandedW - kPanelPad, y + 42, g_cv.fontSmall, kTextBody,
                     DT_LEFT | DT_WORDBREAK);
-        y += 36;
-        DrawTextBox(t2, kPanelPad, y, kExpandedW - kPanelPad, y + 36, g_cv.fontSmall, kTextBody,
+        y += 42;
+        DrawTextBox(t2, kPanelPad, y, kExpandedW - kPanelPad, y + 42, g_cv.fontSmall, kTextBody,
                     DT_LEFT | DT_WORDBREAK);
-        y += 38;
+        y += 44;
     };
     drawBlock(S.HelpCamHead, S.HelpCam1, S.HelpCam2);
     drawBlock(S.HelpCruiseHead, S.HelpCruise1, S.HelpCruise2);
@@ -597,7 +602,6 @@ void RebuildPanel()
         return;
     }
 
-    g_isExitOnly = false;
     int surfW = std::max(640, fl::GetSurfaceWidth());
     int surfH = std::max(480, fl::GetSurfaceHeight());
 
@@ -614,12 +618,12 @@ void RebuildPanel()
 
     // Title bar (left portion acts as drag handle)
     int y = 10;
-    AddHit(kPanelPad, y, kExpandedW - kPanelPad - 134, y + 24, "", 1, 0, true, false);
-    DrawTextBox(S.Video, kPanelPad, y, kExpandedW - kPanelPad - 134, y + 24, g_cv.fontHeading, kTextHeading,
+    AddHit(kPanelPad, y, kExpandedW - kPanelPad - 150, y + 24, "", 1, 0, true, false);
+    DrawTextBox(S.Video, kPanelPad, y, kExpandedW - kPanelPad - 150, y + 24, g_cv.fontHeading, kTextHeading,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     if (!st.HelpOpen && !st.PickerOpen)
-        DrawButton(kExpandedW - kPanelPad - 132, y, kExpandedW - kPanelPad - 52, y + 24, S.Reset, g_cv.fontSmall, 0, kTextMuted, "reset");
+        DrawButton(kExpandedW - kPanelPad - 148, y, kExpandedW - kPanelPad - 52, y + 24, S.Reset, g_cv.fontSmall, 0, kTextMuted, "reset");
     DrawButton(kExpandedW - kPanelPad - 48, y + 1, kExpandedW - kPanelPad - 26, y + 23, L"?", g_cv.fontNormal, kColQuestionBg, kTextSelected, "help");
     DrawButton(kExpandedW - kPanelPad - 22, y + 1, kExpandedW - kPanelPad, y + 23, L"\u2014", g_cv.fontNormal, 0, kTextHeading, "panel");
     y += 32;
@@ -670,13 +674,14 @@ bool UploadTexture(flvm_d3d8::IDirect3DDevice8* dev)
 {
     int reqW = NextPow2(g_cv.width);
     int reqH = NextPow2(g_cv.height);
-    if (!g_cv.texture || g_cv.texW != reqW || g_cv.texH != reqH)
+    if (!g_cv.texture || g_cv.device != dev || g_cv.texW != reqW || g_cv.texH != reqH)
     {
         ReleaseTexture();
         HRESULT hr = flvm_d3d8::Dev_CreateTexture(
             dev, static_cast<UINT>(reqW), static_cast<UINT>(reqH), 1,
             0, flvm_d3d8::D3DFMT_A8R8G8B8, flvm_d3d8::D3DPOOL_MANAGED, &g_cv.texture);
         if (FAILED(hr) || !g_cv.texture) return false;
+        g_cv.device = dev;
         g_cv.texW = reqW;
         g_cv.texH = reqH;
     }
@@ -820,7 +825,14 @@ void Render(flvm_d3d8::IDirect3DDevice8* dev)
         }
     }
 
+    if (g_cv.texture && g_cv.device != dev)
+    {
+        ReleaseTexture();
+        g_dirty = true;
+    }
+
     uint32_t ver = video_mode::GetUiVersion();
+    int rebuiltHover = -2;
     if (ver != g_lastVersion || rec != g_lastExitMode)
     {
         g_dirty = true;
@@ -830,6 +842,7 @@ void Render(flvm_d3d8::IDirect3DDevice8* dev)
         g_lastHover = -2;
         // Refresh panel geometry and hitboxes before testing hover on the new view
         RebuildPanel();
+        rebuiltHover = -1;
     }
 
     g_hoveredIdx = g_dragging ? -1 : HitTest(mx, my);
@@ -841,12 +854,13 @@ void Render(flvm_d3d8::IDirect3DDevice8* dev)
 
     if (g_dirty)
     {
-        RebuildPanel();
+        if (rebuiltHover != g_hoveredIdx)
+            RebuildPanel();
         if (!UploadTexture(dev)) return;
         g_dirty = false;
     }
 
-    if (!g_cv.texture) return;
+    if (!g_cv.texture || g_cv.texW <= 0 || g_cv.texH <= 0) return;
 
     // Save Freelancer's D3D8 state cleanly
     DWORD sbToken = 0;
@@ -943,41 +957,6 @@ bool HandleMouseWheel(int notches)
         g_dirty = true;
     }
     return true;
-}
-
-void SetupOverlayRenderStates(flvm_d3d8::IDirect3DDevice8* dev)
-{
-    flvm_d3d8::Dev_SetPixelShader(dev, 0);
-    flvm_d3d8::Dev_SetVertexShader(dev, kVertexFvf);
-    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_ZENABLE, FALSE);
-    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_ZWRITEENABLE, FALSE);
-    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_CULLMODE, flvm_d3d8::D3DCULL_NONE);
-    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_LIGHTING, FALSE);
-    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_FOGENABLE, FALSE);
-    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_STENCILENABLE, FALSE);
-    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_ALPHATESTENABLE, FALSE);
-    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_ALPHABLENDENABLE, TRUE);
-    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_SRCBLEND, flvm_d3d8::D3DBLEND_SRCALPHA);
-    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_DESTBLEND, flvm_d3d8::D3DBLEND_INVSRCALPHA);
-    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_FILLMODE, flvm_d3d8::D3DFILL_SOLID);
-    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_CLIPPING, FALSE);
-    flvm_d3d8::Dev_SetRenderState(dev, flvm_d3d8::D3DRS_COLORWRITEENABLE, 0x0F);
-
-    flvm_d3d8::Dev_SetTexture(dev, 0, g_cv.texture);
-    flvm_d3d8::Dev_SetTexture(dev, 1, nullptr);
-    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_COLOROP, flvm_d3d8::D3DTOP_SELECTARG1);
-    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_COLORARG1, flvm_d3d8::D3DTA_TEXTURE);
-    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_ALPHAOP, flvm_d3d8::D3DTOP_SELECTARG1);
-    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_ALPHAARG1, flvm_d3d8::D3DTA_TEXTURE);
-    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_TEXCOORDINDEX, 0);
-    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_TEXTURETRANSFORMFLAGS, flvm_d3d8::D3DTTFF_DISABLE);
-    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_MINFILTER, flvm_d3d8::D3DTEXF_POINT);
-    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_MAGFILTER, flvm_d3d8::D3DTEXF_POINT);
-    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_MIPFILTER, flvm_d3d8::D3DTEXF_NONE);
-    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_ADDRESSU, flvm_d3d8::D3DTADDRESS_CLAMP);
-    flvm_d3d8::Dev_SetTextureStageState(dev, 0, flvm_d3d8::D3DTSS_ADDRESSV, flvm_d3d8::D3DTADDRESS_CLAMP);
-    flvm_d3d8::Dev_SetTextureStageState(dev, 1, flvm_d3d8::D3DTSS_COLOROP, flvm_d3d8::D3DTOP_DISABLE);
-    flvm_d3d8::Dev_SetTextureStageState(dev, 1, flvm_d3d8::D3DTSS_ALPHAOP, flvm_d3d8::D3DTOP_DISABLE);
 }
 
 } // namespace overlay_ui

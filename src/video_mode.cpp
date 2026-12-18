@@ -33,7 +33,7 @@ namespace
     UiState  g_ui;
     uint32_t g_uiVersion = 1;
 
-    bool g_active         = false;
+    std::atomic<bool> g_active{false};
     bool g_steering       = false;
     bool g_revealExit     = false;
     bool g_camInit        = false;
@@ -439,7 +439,7 @@ namespace
             fl::SwitchSpaceCameraMode("third_person", fl::GetPlayerObjRW());
             g_restoreCockpit = true;
         }
-        g_active = true;
+        g_active.store(true, std::memory_order_release);
         g_camInit = false;
         g_phase = 0.f;
         CenterVideoCursor();
@@ -617,9 +617,8 @@ void Stop()
         g_startedCruise      = false;
     }
 
-    bool wasActive = g_active;
+    bool wasActive = g_active.exchange(false, std::memory_order_acq_rel);
     g_steering   = false;
-    g_active     = false;
     g_revealExit = false;
     g_camInit    = false;
 
@@ -798,11 +797,11 @@ void RestoreCamera()
     g_modifiedCam = nullptr;
 }
 
-bool Recording()   { return g_active; }
+bool Recording()   { return g_active.load(std::memory_order_acquire); }
 bool InFlight()    { return g_inFlight; }
-bool KeepView()    { return g_active && g_ui.Natural; }
+bool KeepView()    { return g_active.load(std::memory_order_relaxed) && g_ui.Natural; }
 bool ShowExit()    { return g_revealExit; }
-bool MuteChatter() { return g_active && !g_ui.Chatter; }
+bool MuteChatter() { return g_active.load(std::memory_order_relaxed) && !g_ui.Chatter; }
 
 uint32_t SelectedScore()
 {

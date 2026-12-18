@@ -85,8 +85,21 @@ namespace
         };
 
         std::string line;
+        bool firstLine = true;
         while (std::getline(f, line))
         {
+            if (firstLine)
+            {
+                firstLine = false;
+                // Strip optional UTF-8 BOM so line 1 "[Sound]" is never skipped
+                if (line.size() >= 3 &&
+                    static_cast<unsigned char>(line[0]) == 0xEF &&
+                    static_cast<unsigned char>(line[1]) == 0xBB &&
+                    static_cast<unsigned char>(line[2]) == 0xBF)
+                {
+                    line.erase(0, 3);
+                }
+            }
             size_t semi = line.find(';');
             if (semi != std::string::npos) line.resize(semi);
             line = Trim(line);
@@ -134,8 +147,9 @@ void LoadIfNeeded()
         size_t len = 0;
         while (len < 260 && dataPathPtr[len] != '\0') ++len;
         std::string dp(dataPathPtr, len);
-        // Relative to EXE dir if not absolute
-        if (dp.size() >= 2 && dp[1] == ':')
+        // Relative to EXE dir if not absolute (drive letter or UNC path)
+        bool isAbsolute = dp.size() >= 2 && (dp[1] == ':' || (dp[0] == '\\' && dp[1] == '\\'));
+        if (isAbsolute)
             ParseMusicIni(dp + "\\AUDIO\\music.ini", seen);
         else if (!exeDir.empty())
             ParseMusicIni(exeDir + "\\" + dp + "\\AUDIO\\music.ini", seen);

@@ -1,5 +1,13 @@
 #pragma once
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
 #include "i18n.h"
 #include <string>
 
@@ -9,7 +17,6 @@ namespace config
 struct Settings
 {
     i18n::Lang Language       = i18n::Lang::English;
-    bool       LanguageAuto   = false;
     int        PosX           = 16;
     int        PosY           = 84;
     bool       ShowButton     = true;

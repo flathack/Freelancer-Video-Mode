@@ -1,0 +1,8 @@
+build/
+build_msvc/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.zip

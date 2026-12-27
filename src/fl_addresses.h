@@ -124,10 +124,13 @@ namespace exe
     constexpr uintptr_t kFirstPersonCamera     = 0x00678ba4; // SpaceCamera
     constexpr uintptr_t kThirdPersonCamera     = 0x00678d48; // SpaceCamera
     constexpr uintptr_t kTurretCamera          = 0x00678f60; // SpaceCamera
-    constexpr uintptr_t kSwitchSpaceCameraMode = 0x00549e70; // cdecl(const char*, void*)
+    constexpr uintptr_t kCameraController      = 0x00678b98; // owns all space cameras
+    constexpr uintptr_t kCameraControllerReady = 0x00678ba0; // unsigned char
+    constexpr uintptr_t kSwitchSpaceCameraMode = 0x00549e70; // thiscall(kCameraController, const char*, void*)
     constexpr uintptr_t kIsFirstPersonCam      = 0x0054bc80; // cdecl() -> bool
     constexpr uintptr_t kIsDockingCam          = 0x0054bca0; // cdecl() -> bool
     constexpr uintptr_t kGetPlayerObjRW        = 0x0054baf0; // cdecl() -> void*
+    constexpr uintptr_t kGetPlayerSystem       = 0x004c4830; // cdecl() -> unsigned (system id)
     constexpr uintptr_t kGetLastPlayerThrottle = 0x004c7a00; // cdecl() -> float
     constexpr uintptr_t kSetPlayerCruise       = 0x004c7a90; // cdecl(bool)
     constexpr uintptr_t kSetPlayerThrottle     = 0x004c7af0; // cdecl(float)
@@ -238,10 +241,11 @@ inline void SetSpaceCameraPlayerPreference(int pref)
     *reinterpret_cast<int*>(exe::kPlayerCamPref) = pref;
 }
 
-inline SpaceCamera* SwitchSpaceCameraMode(const char* mode, void* attach)
+inline void SwitchSpaceCameraMode(const char* mode)
 {
-    using Fn = SpaceCamera*(__cdecl*)(const char*, void*);
-    return reinterpret_cast<Fn>(exe::kSwitchSpaceCameraMode)(mode, attach);
+    if (!*reinterpret_cast<const unsigned char*>(exe::kCameraControllerReady)) return;
+    using Fn = void*(FL_THISCALL*)(void*, const char*, void*);
+    reinterpret_cast<Fn>(exe::kSwitchSpaceCameraMode)(reinterpret_cast<void*>(exe::kCameraController), mode, nullptr);
 }
 
 inline bool IsFirstPersonCameraCurrent()
@@ -260,6 +264,12 @@ inline void* GetPlayerObjRW()
 {
     using Fn = void*(__cdecl*)();
     return reinterpret_cast<Fn>(exe::kGetPlayerObjRW)();
+}
+
+inline unsigned GetPlayerSystem()
+{
+    using Fn = unsigned(__cdecl*)();
+    return reinterpret_cast<Fn>(exe::kGetPlayerSystem)();
 }
 
 inline void* ObjRW_CObject(void* objRW)
@@ -359,6 +369,13 @@ inline int GetSurfaceHeight()
 
 inline int GetCursorX() { return *reinterpret_cast<int*>(exe::kCursorX); }
 inline int GetCursorY() { return *reinterpret_cast<int*>(exe::kCursorY); }
+
+// GetAsyncKeyState reports physical buttons, Freelancer follows the "swap mouse buttons" setting.
+inline bool IsPrimaryMouseButtonDown()
+{
+    int vk = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
+    return (GetAsyncKeyState(vk) & 0x8000) != 0;
+}
 
 inline void SetSoftwareCursor(int x, int y)
 {

@@ -11,7 +11,13 @@ add_library(VideoMode SHARED
     src/soundtrack.cpp
     src/fl_hooks.cpp
     src/video_mode.cpp
+    src/camera_path.cpp
+    src/free_camera.cpp
+    src/path_store.cpp
     src/overlay_ui.cpp
+    src/screenshot.cpp
+    src/obs_protocol.cpp
+    src/obs_client.cpp
 )
 
 set_target_properties(VideoMode PROPERTIES
@@ -22,7 +28,7 @@ set_target_properties(VideoMode PROPERTIES
 )
 
 target_compile_definitions(VideoMode PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_link_libraries(VideoMode PRIVATE user32 gdi32)
+target_link_libraries(VideoMode PRIVATE user32 gdi32 shell32 ws2_32)
 
 if(MSVC)
     target_compile_options(VideoMode PRIVATE /W4 /O2 /MT)

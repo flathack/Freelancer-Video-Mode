@@ -1,8 +1,16 @@
 #include "video_mode.h"
 #include "fl_addresses.h"
+#include "camera_path.h"
+#include "free_camera.h"
+#include "path_store.h"
+#include "rotation.h"
 #include "soundtrack.h"
 #include "config.h"
 #include "i18n.h"
+#include "obs_client.h"
+#include "overlay_ui.h"
+#include "screenshot.h"
+#include "text_util.h"
 
 #include <algorithm>
 #include <atomic>
@@ -21,6 +29,18 @@ namespace
     constexpr int   kExitRevealWidth    = 108;
     constexpr int   kExitRevealHeight   = 90;
     constexpr DWORD kSpaceTickTimeoutMs = 250;
+    constexpr int   kSpaceTickMaxFrames = 3;
+    constexpr int   kPhotoSettleFrames  = 3;    // until HUD, lights and camera have changed
+    constexpr DWORD kObsStopTimeoutMs   = 500;
+    constexpr DWORD kToastMs            = 4500;
+    constexpr DWORD kObsStartWaitMs     = 3000; // a camera path waits this long for the recording to begin
+    constexpr float kMultiplayerRange   = 2000.f;  // the own camera stays near the ship, it must not be a scout
+    constexpr float kResumeRange        = 10000.f; // go on editing at the last point, if it is not further away
+    constexpr float kEditorResponse     = 10.f;
+    constexpr float kLevelSpeed         = 2.5f;    // rad/s, tilting back after flying over the ship
+    constexpr DWORD kObsAbortMs         = 15000;   // no longer our recording after this time
+    constexpr int   kGuideStepsPerPart  = 24;      // corners of the drawn path between two points
+    constexpr int   kGuideStepsMax      = 600;
 
     constexpr int   kSpeeds[]    = {0, 100, 200, 300, 500, 1000, 1500, 2000, 3000, 4000, 5000};
     constexpr int   kRates[]     = {100, 75, 50, 25, 125, 150};
@@ -28,6 +48,7 @@ namespace
     constexpr int   kRange[]     = {100, 125, 150, 200, 300, 60, 75};
     constexpr int   kElevation[] = {12, 25, 45, 70, -30, -12, 0};
     constexpr int   kOrbit[]     = {0, 3, 6, 12, 24, -24, -12, -6, -3};
+    constexpr int   kDurations[] = {3, 5, 8, 10, 15, 20, 30, 45, 60, 90, 120, 180, 300};
     constexpr float kResponse[]  = {7.f, 4.f, 2.f, 14.f, 0.f};
 
     UiState  g_ui;
@@ -46,6 +67,23 @@ namespace
     float g_origPos[3]    = {};
     fl::SpaceCamera* g_modifiedCam = nullptr;
 
+    // Free camera and camera path. Their poses are relative to a frame: the star system or the ship.
+    bool g_editing = false; // points are being set, nothing is filmed
+    free_camera::Camera g_freeCam;
+    bool  g_freeLookAtShip = false;
+    int   g_lookX = 0, g_lookY = 0; // mouse movement not used yet
+    camera_path::Pose g_frame;
+    bool  g_frameInit = false;
+    path_store::Path   g_path;
+    camera_path::Curve g_curve;
+    unsigned g_pathSystem = 0;  // what is loaded: system, 0 = relative to the ship
+    int      g_pathSlot   = -1; // -1 = nothing
+    float    g_pathTime   = 0.f;
+    DWORD    g_shotSince  = 0;
+    float    g_aim[4] = {1.f, 0.f, 0.f, 0.f}; // looking at the ship, relative to the frame
+    camera_path::Pose g_view;   // the last camera shown, to draw the path into the picture
+    float    g_viewSlope  = 1.f; // half the picture width at a distance of 1
+
     // Flight control state (Singleplayer only)
     std::atomic<void*>    g_subject{nullptr};
     std::atomic<unsigned> g_shipId{0};
@@ -63,6 +101,30 @@ namespace
     std::atomic<bool>        g_npcStealth{false};
 
     DWORD g_lastSpaceTick = 0;
+    int   g_framesSinceSpaceTick = 0;
+
+    // Screenshots
+    bool g_photo        = false; // short shot without HUD that ends itself after the picture
+    int  g_photoFrames  = 0;
+    bool g_captureFrame = false; // read back the current frame as soon as it is drawn
+    int  g_photosSaved  = 0;     // not announced yet
+
+    // OBS
+    bool     g_obsBooted    = false;
+    bool     g_obsStarted   = false; // the running recording was started by us
+    bool     g_obsRuns      = false; // ... and OBS has confirmed it
+    DWORD    g_obsAbortSince = 0;
+    bool     g_obsAbort     = false; // stopped before OBS had begun: stop as soon as it reports the start
+    bool     g_closing      = false; // user has stopped, waiting for OBS
+    DWORD    g_closingSince = 0;
+    unsigned g_obsVersion   = 0;
+    unsigned g_obsFailures  = 0;
+    unsigned g_obsSaved     = 0;
+
+    // Short message, only visible while not filming
+    std::wstring g_toast;
+    bool         g_toastError = false;
+    DWORD        g_toastSince = 0; // 0 = not shown yet
 
     // Audio mute (read from audio thread)
     std::atomic<long> g_silentInstance{-1};
@@ -76,94 +138,24 @@ namespace
     bool g_focusInit = false;
     unsigned g_previewTargetId = 0;
 
-    // Quaternion math (matching REM exactly)
-    void MatToQuat(const float M[9], float Q[4])
-    {
-        float Tr = M[0] + M[4] + M[8];
-        if (Tr > 0.0f)
-        {
-            float S = std::sqrt(Tr + 1.0f) * 2.0f;
-            Q[0] = 0.25f * S;
-            Q[1] = (M[7] - M[5]) / S;
-            Q[2] = (M[2] - M[6]) / S;
-            Q[3] = (M[3] - M[1]) / S;
-        }
-        else if (M[0] > M[4] && M[0] > M[8])
-        {
-            float S = std::sqrt(1.0f + M[0] - M[4] - M[8]) * 2.0f;
-            Q[0] = (M[7] - M[5]) / S;
-            Q[1] = 0.25f * S;
-            Q[2] = (M[1] + M[3]) / S;
-            Q[3] = (M[2] + M[6]) / S;
-        }
-        else if (M[4] > M[8])
-        {
-            float S = std::sqrt(1.0f + M[4] - M[0] - M[8]) * 2.0f;
-            Q[0] = (M[2] - M[6]) / S;
-            Q[1] = (M[1] + M[3]) / S;
-            Q[2] = 0.25f * S;
-            Q[3] = (M[5] + M[7]) / S;
-        }
-        else
-        {
-            float S = std::sqrt(1.0f + M[8] - M[0] - M[4]) * 2.0f;
-            Q[0] = (M[3] - M[1]) / S;
-            Q[1] = (M[2] + M[6]) / S;
-            Q[2] = (M[5] + M[7]) / S;
-            Q[3] = 0.25f * S;
-        }
-    }
-
-    void QuatToMat(const float Q[4], float M[9])
-    {
-        float W = Q[0], X = Q[1], Y = Q[2], Z = Q[3];
-        M[0] = 1.f - 2.f * (Y * Y + Z * Z);
-        M[1] = 2.f * (X * Y - Z * W);
-        M[2] = 2.f * (X * Z + Y * W);
-        M[3] = 2.f * (X * Y + Z * W);
-        M[4] = 1.f - 2.f * (X * X + Z * Z);
-        M[5] = 2.f * (Y * Z - X * W);
-        M[6] = 2.f * (X * Z - Y * W);
-        M[7] = 2.f * (Y * Z + X * W);
-        M[8] = 1.f - 2.f * (X * X + Y * Y);
-    }
-
-    void Slerp(const float A[4], const float B0[4], float T, float Out[4])
-    {
-        float B[4] = {B0[0], B0[1], B0[2], B0[3]};
-        float D = A[0] * B[0] + A[1] * B[1] + A[2] * B[2] + A[3] * B[3];
-        if (D < 0.0f)
-        {
-            D = -D;
-            for (float& v : B) v = -v;
-        }
-        if (D > 1.0f) D = 1.0f;
-        float Wa = 1.0f - T, Wb = T;
-        if (D < 0.9995f)
-        {
-            float Th = std::acos(D);
-            float S  = std::sin(Th);
-            if (S > 1e-6f)
-            {
-                Wa = std::sin((1.0f - T) * Th) / S;
-                Wb = std::sin(T * Th) / S;
-            }
-        }
-        float L = 0.0f;
-        for (int k = 0; k < 4; ++k)
-        {
-            Out[k] = A[k] * Wa + B[k] * Wb;
-            L += Out[k] * Out[k];
-        }
-        L = std::sqrt(L);
-        float inv = (L > 1e-6f) ? (1.0f / L) : 1.0f;
-        for (int k = 0; k < 4; ++k) Out[k] *= inv;
-    }
-
     template <class T, size_t N>
     void StepIdx(int& idx, const T (&)[N], int dir)
     {
         idx = (idx + dir + static_cast<int>(N)) % static_cast<int>(N);
+    }
+
+    // Next or previous value of a rising list, also from a value between two entries
+    template <size_t N>
+    int StepSorted(const int (&list)[N], int value, int dir)
+    {
+        auto first = std::begin(list), last = std::end(list);
+        if (dir > 0)
+        {
+            auto it = std::upper_bound(first, last, value);
+            return it == last ? *first : *it;
+        }
+        auto it = std::lower_bound(first, last, value);
+        return *(it == first ? last - 1 : it - 1);
     }
 
     bool IsSinglePlayer()
@@ -194,6 +186,47 @@ namespace
         if (!cobj) return false;
         unsigned cls = *reinterpret_cast<const unsigned*>(reinterpret_cast<const char*>(cobj) + fl::exe::kCObject_ClassOffset);
         return (cls & fl::exe::kShipClassMask) == fl::exe::kShipClassMask;
+    }
+
+    void ShowToast(std::wstring text, bool isError)
+    {
+        g_toast = std::move(text);
+        g_toastError = isError;
+        g_toastSince = 0;
+    }
+
+    void ConnectObs()
+    {
+        config::ReloadObs();
+        obs_client::Settings s;
+        s.Host = config::g_cfg.ObsHost;
+        s.Port = config::g_cfg.ObsPort;
+        s.PasswordUtf8 = text_util::ToUtf8(text_util::ToWide(config::g_cfg.ObsPassword, CP_ACP));
+        obs_client::Enable(s);
+    }
+
+    const wchar_t* ObsStateText(obs_client::State st)
+    {
+        const auto& S = i18n::Get(config::g_cfg.Language);
+        switch (st)
+        {
+        case obs_client::State::Connecting:   return S.ObsConnecting;
+        case obs_client::State::NeedPassword: return S.ObsNeedPassword;
+        case obs_client::State::BadPassword:  return S.ObsBadPassword;
+        case obs_client::State::Ready:        return S.ObsReady;
+        case obs_client::State::Recording:    return S.ObsRecording;
+        case obs_client::State::Saving:       return S.ObsSaving;
+        default:                              return S.ObsHint;
+        }
+    }
+
+    void EndObsRecording()
+    {
+        if (!g_obsStarted) return;
+        g_obsStarted = false;
+        g_obsAbort = obs_client::GetState() != obs_client::State::Recording;
+        g_obsAbortSince = GetTickCount();
+        obs_client::StopRecord();
     }
 
     void CenterVideoCursor()
@@ -389,6 +422,24 @@ namespace
             g_ui.SpinText = S.Off;
         }
 
+        g_ui.PathPoints = static_cast<int>(g_path.Points.size());
+        g_ui.PathSoft   = g_path.Soft;
+        g_ui.LookAtShip = g_ui.Mode == PathView ? g_path.LookAtShip : g_freeLookAtShip;
+        if (g_ui.PathPoints > 0)
+            std::swprintf(buf, 64, L"%d \u00B7 %d %ls", g_ui.PathSlot + 1, g_ui.PathPoints,
+                          g_ui.PathPoints == 1 ? S.PathPoint : S.PathPoints);
+        else
+            std::swprintf(buf, 64, L"%d \u00B7 %ls", g_ui.PathSlot + 1, S.PathEmpty);
+        g_ui.PathText = buf;
+        std::swprintf(buf, 64, L"%d s", g_path.Seconds);
+        g_ui.PathTimeText = buf;
+
+        obs_client::State obs = obs_client::GetState();
+        g_ui.ObsEnabled = config::g_cfg.ObsEnabled;
+        g_ui.ObsGood    = obs == obs_client::State::Ready || obs == obs_client::State::Recording ||
+                          obs == obs_client::State::Saving;
+        g_ui.ObsText    = ObsStateText(obs);
+
         const wchar_t* views[4] = {S.ViewBehind, S.ViewRight, S.ViewFront, S.ViewLeft};
         g_ui.AngleText = views[g_ui.Angle % 4];
 
@@ -432,18 +483,120 @@ namespace
         ++g_uiVersion;
     }
 
+    // The free camera and the path do not follow a ship like the other modes
+    bool OwnCamera() { return !g_ui.Natural && (g_ui.Mode == FreeView || g_ui.Mode == PathView); }
+
+    // A real shot, no screenshot and no setting of points
+    bool Filming() { return g_active.load(std::memory_order_relaxed) && !g_photo && !g_editing; }
+
     void BeginShot()
     {
-        if (g_ui.Mode == ChaseView && !g_ui.Natural && fl::IsFirstPersonCameraCurrent())
+        if ((OwnCamera() || (g_ui.Mode == ChaseView && !g_ui.Natural)) && fl::IsFirstPersonCameraCurrent())
         {
-            fl::SwitchSpaceCameraMode("third_person", fl::GetPlayerObjRW());
+            fl::SwitchSpaceCameraMode("third_person");
             g_restoreCockpit = true;
         }
         g_active.store(true, std::memory_order_release);
         g_camInit = false;
         g_phase = 0.f;
-        CenterVideoCursor();
+        g_frameInit = false;
+        g_pathTime = 0.f;
+        g_shotSince = GetTickCount();
+        g_lookX = g_lookY = 0;
+        g_ui.ConfirmDelete = false;
+        if (!g_photo) CenterVideoCursor();
         ++g_uiVersion;
+    }
+
+    // NPC camera: remember the ship selected in the scanner. Opens the panel if there is none.
+    bool PrepareNpcCamera()
+    {
+        if (g_ui.Mode != NpcView || g_ui.Natural) return true;
+        void* target = SelectedNpcObjRW();
+        if (!target)
+        {
+            g_ui.PanelOpen = true;
+            g_ui.Tab = TabCamera;
+            ShowToast(i18n::Get(config::g_cfg.Language).SelectNpc, true);
+            SyncUiStrings();
+            return false;
+        }
+        if (g_focusInit && fl::g_api.BaseWatcher_Set)
+        {
+            const void* watchable = reinterpret_cast<const char*>(target) + fl::exe::kObjRW_WatchableOffset;
+            fl::g_api.BaseWatcher_Set(&g_focus, watchable);
+        }
+        return true;
+    }
+
+    void PollScreenshots()
+    {
+        const auto& S = i18n::Get(config::g_cfg.Language);
+        screenshot::Result r;
+        while (screenshot::PopResult(r))
+        {
+            if (!r.Ok)
+            {
+                ShowToast(S.ShotFailed, true);
+                continue;
+            }
+            ++g_photosSaved;
+            if (g_photosSaved == 1)
+                ShowToast(std::wstring(S.ShotSaved) + r.FileName, false);
+            else
+                ShowToast(std::to_wstring(g_photosSaved) + S.ShotsSaved, false);
+        }
+    }
+
+    void PollObs()
+    {
+        // The start we wanted to undo never came. A recording from now on was started by the user
+        if (g_obsAbort && GetTickCount() - g_obsAbortSince > kObsAbortMs)
+            g_obsAbort = false;
+        if (!g_obsBooted)
+        {
+            // Not in Init(): that runs inside DllMain, where threads must not be started
+            g_obsBooted = true;
+            if (config::g_cfg.ObsEnabled) ConnectObs();
+        }
+        if (obs_client::GetVersion() == g_obsVersion) return;
+
+        const auto& S = i18n::Get(config::g_cfg.Language);
+        obs_client::Status st = obs_client::GetStatus();
+        g_obsVersion = st.Version;
+        if (g_obsAbort && st.Current == obs_client::State::Recording)
+        {
+            g_obsAbort = false;
+            obs_client::StopRecord();
+        }
+        if (g_obsStarted && st.Current == obs_client::State::Recording)
+        {
+            g_obsRuns = true;
+        }
+        else if (g_obsStarted && g_obsRuns)
+        {
+            // Stopped in OBS, or OBS is gone. The next recording is none of our business
+            g_obsStarted = false;
+            if (st.Current == obs_client::State::Connecting)
+            {
+                if (g_active) Stop();
+                ShowToast(S.ObsLost, true);
+            }
+        }
+        if (st.StartFailures != g_obsFailures)
+        {
+            g_obsFailures = st.StartFailures;
+            g_obsStarted = false;
+            g_obsAbort = false;
+            if (g_active) Stop();
+            ShowToast(S.ObsStartFailed, true);
+        }
+        if (st.SavedCount != g_obsSaved)
+        {
+            g_obsSaved = st.SavedCount;
+            ShowToast(std::wstring(S.ObsSaved) + st.SavedFile, false);
+        }
+        SyncUiStrings();
     }
 
     // Build ship-local chase/orbit orientation matrix (columns: right, up, back).
@@ -467,6 +620,237 @@ namespace
         }
     }
 
+    camera_path::Pose ToWorld(const camera_path::Pose& local)
+    {
+        camera_path::Pose out;
+        rotation::Rotate(g_frame.Rot, local.Pos, out.Pos);
+        for (int k = 0; k < 3; ++k) out.Pos[k] += g_frame.Pos[k];
+        rotation::Multiply(g_frame.Rot, local.Rot, out.Rot);
+        return out;
+    }
+
+    camera_path::Pose ToLocal(const camera_path::Pose& world)
+    {
+        camera_path::Pose out;
+        float back[4], way[3];
+        rotation::Conjugate(g_frame.Rot, back);
+        for (int k = 0; k < 3; ++k) way[k] = world.Pos[k] - g_frame.Pos[k];
+        rotation::Rotate(back, way, out.Pos);
+        rotation::Multiply(back, world.Rot, out.Rot);
+        return out;
+    }
+
+    float DistanceTo(const camera_path::Pose& pose, const fl::Vec3& p)
+    {
+        float dx = pose.Pos[0] - p.x, dy = pose.Pos[1] - p.y, dz = pose.Pos[2] - p.z;
+        return std::sqrt(dx * dx + dy * dy + dz * dz);
+    }
+
+    // The star system stands still, the ship takes the camera along (its turns as soft as set)
+    void UpdateFrame(const void* shipObj, const fl::Vec3& shipPos, float dt)
+    {
+        if (!g_ui.AttachShip)
+        {
+            g_frame = camera_path::Pose{};
+            return;
+        }
+        const auto& M = *reinterpret_cast<const fl::Matrix3*>(
+            reinterpret_cast<const char*>(shipObj) + fl::exe::kCObject_OrientOffset);
+        float rot[4];
+        rotation::MatToQuat(&M.m[0][0], rot);
+        float resp = g_frameInit ? kResponse[g_ui.Smooth] : 0.f;
+        float alpha = resp > 0.f ? 1.f - std::exp(-resp * std::max(dt, 0.f)) : 1.f;
+        rotation::Slerp(g_frame.Rot, rot, alpha, g_frame.Rot);
+        g_frame.Pos[0] = shipPos.x;
+        g_frame.Pos[1] = shipPos.y;
+        g_frame.Pos[2] = shipPos.z;
+        g_frameInit = true;
+    }
+
+    void RebuildCurve()
+    {
+        g_curve.Build(g_path.Points, g_path.LookAtShip);
+    }
+
+    void SavePath()
+    {
+        if (g_pathSlot < 0) return;
+        if (!path_store::Save(g_pathSystem, g_pathSlot, g_path))
+            ShowToast(i18n::Get(config::g_cfg.Language).PathNotSaved, true);
+    }
+
+    // Load the path that belongs to the current star system and the settings in the panel
+    void SelectPath()
+    {
+        unsigned system = g_ui.AttachShip ? 0 : fl::GetPlayerSystem();
+        int slot = (g_ui.AttachShip || system) ? g_ui.PathSlot : -1;
+        if (system == g_pathSystem && slot == g_pathSlot) return;
+        g_pathSystem = system;
+        g_pathSlot   = slot;
+        g_path = slot >= 0 ? path_store::Load(system, slot) : path_store::Path{};
+        RebuildCurve();
+        SyncUiStrings();
+    }
+
+    free_camera::Input ReadFreeCameraInput()
+    {
+        free_camera::Input in;
+        in.LookRight = static_cast<float>(g_lookX);
+        in.LookDown  = static_cast<float>(g_lookY);
+        g_lookX = g_lookY = 0;
+        if (GetForegroundWindow() != fl::GetGameWindow()) return in;
+        auto axis = [](int plus, int minus)
+        {
+            return ((GetAsyncKeyState(plus) & 0x8000) ? 1.f : 0.f) - ((GetAsyncKeyState(minus) & 0x8000) ? 1.f : 0.f);
+        };
+        in.Forward = axis('W', 'S');
+        in.Right   = axis('D', 'A');
+        in.Up      = axis('E', 'Q');
+        in.Roll    = axis(VK_RIGHT, VK_LEFT);
+        in.Fast    = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+        return in;
+    }
+
+    // The free camera begins at the last point when setting points, else at the game's camera
+    void PlaceFreeCamera(const fl::Vec3& shipPos)
+    {
+        if (g_editing && !g_path.Points.empty())
+        {
+            const camera_path::Pose& last = g_path.Points.back();
+            float range = IsSinglePlayer() ? kResumeRange : kMultiplayerRange;
+            if (g_ui.AttachShip || DistanceTo(last, shipPos) <= range)
+            {
+                g_freeCam.Reset(last, false);
+                return;
+            }
+        }
+        camera_path::Pose game;
+        std::memcpy(game.Pos, g_origPos, sizeof(game.Pos));
+        rotation::MatToQuat(g_origMat, game.Rot);
+        g_freeCam.Reset(ToLocal(game), !g_photo); // a screenshot shows exactly what the player sees
+    }
+
+    // Time of the path, waiting at the first point until OBS really records
+    float AdvancePath(float dt)
+    {
+        float now = g_pathTime;
+        bool waiting = g_obsStarted && obs_client::GetState() != obs_client::State::Recording &&
+                       GetTickCount() - g_shotSince < kObsStartWaitMs;
+        if (!waiting) g_pathTime += std::clamp(dt, 0.f, 0.1f);
+        return std::min(now / static_cast<float>(g_path.Seconds), 1.f);
+    }
+
+    void ApplyOwnCamera(fl::SpaceCamera* cam, void* playerRW, float dt)
+    {
+        const void* shipObj = fl::ObjRW_CObject(playerRW);
+        if (!shipObj)
+        {
+            Stop();
+            return;
+        }
+        bool byHand = g_editing || g_ui.Mode == FreeView;
+        if (!byHand && g_curve.Empty()) return; // a screenshot without any point: the game's camera
+
+        g_modifiedCam = cam;
+        std::memcpy(g_origMat, cam->World, sizeof(g_origMat));
+        std::memcpy(g_origPos, cam->WorldPos, sizeof(g_origPos));
+
+        const fl::Vec3 shipPos = fl::ObjRW_GetPosition(playerRW);
+        UpdateFrame(shipObj, shipPos, dt);
+
+        camera_path::Pose local;
+        bool finished = false;
+        if (byHand)
+        {
+            if (g_camInit)
+                g_freeCam.Update(ReadFreeCameraInput(), dt, g_editing ? kEditorResponse : kResponse[g_ui.Smooth]);
+            else
+                PlaceFreeCamera(shipPos);
+            local = g_freeCam.Get();
+        }
+        else
+        {
+            float t = AdvancePath(dt);
+            local = g_curve.At(g_path.Soft ? camera_path::Ease(t) : t);
+            finished = t >= 1.f;
+        }
+
+        camera_path::Pose world = ToWorld(local);
+        float away = DistanceTo(world, shipPos);
+        if (away > kMultiplayerRange && !IsSinglePlayer())
+        {
+            const float center[3] = {shipPos.x, shipPos.y, shipPos.z};
+            for (int k = 0; k < 3; ++k)
+                world.Pos[k] = center[k] + (world.Pos[k] - center[k]) * (kMultiplayerRange / away);
+            if (byHand) g_freeCam.MoveTo(ToLocal(world).Pos);
+        }
+        if (g_ui.LookAtShip && !g_editing)
+        {
+            // Calculated relative to the frame, so that the horizon tilts along with the ship
+            camera_path::Pose ship, here = ToLocal(world);
+            ship.Pos[0] = shipPos.x;
+            ship.Pos[1] = shipPos.y;
+            ship.Pos[2] = shipPos.z;
+            ship = ToLocal(ship);
+            const float toShip[3] = {ship.Pos[0] - here.Pos[0], ship.Pos[1] - here.Pos[1], ship.Pos[2] - here.Pos[2]};
+            const float up[3] = {0.f, 1.f, 0.f};
+            if (!g_camInit && !rotation::LookAlong(toShip, up, g_aim))
+                std::memcpy(g_aim, here.Rot, sizeof(g_aim));
+            rotation::LookAlongSmooth(toShip, up, g_aim, kLevelSpeed * std::clamp(dt, 0.f, 0.1f), g_aim);
+            rotation::Multiply(g_frame.Rot, g_aim, world.Rot);
+            if (byHand) g_freeCam.Aim(g_aim);
+        }
+        g_camInit = true;
+
+        rotation::QuatToMat(world.Rot, cam->World);
+        std::memcpy(cam->WorldPos, world.Pos, sizeof(world.Pos));
+        cam->bViewDirty = 1;
+        g_view = world;
+        g_viewSlope = std::tan(cam->HalfFovXDeg * kDegToRad);
+
+        if (finished && g_ui.PathEndsVideo && !g_photo && !g_closing) RequestStop();
+    }
+
+    // Position in the picture of a pose given relative to the frame
+    GuidePoint Project(const camera_path::Pose& local)
+    {
+        GuidePoint out;
+        camera_path::Pose world = ToWorld(local);
+        float back[4], way[3];
+        rotation::Conjugate(g_view.Rot, back);
+        for (int k = 0; k < 3; ++k) way[k] = world.Pos[k] - g_view.Pos[k];
+        rotation::Rotate(back, way, way);
+        float depth = -way[2];
+        if (depth < 1.f || g_viewSlope < 1e-3f) return out;
+        float w = static_cast<float>(fl::GetSurfaceWidth()), h = static_cast<float>(fl::GetSurfaceHeight());
+        float pixels = w * 0.5f / (depth * g_viewSlope);
+        out.X = w * 0.5f + way[0] * pixels;
+        out.Y = h * 0.5f - way[1] * pixels;
+        out.Visible = std::fabs(out.X) < 20000.f && std::fabs(out.Y) < 20000.f;
+        return out;
+    }
+
+    // Camera path: refuse to start without points or, in multiplayer, far away from the own ship
+    bool PreparePath()
+    {
+        if (g_ui.Mode != PathView || g_ui.Natural) return true;
+        const auto& S = i18n::Get(config::g_cfg.Language);
+        SelectPath();
+        const wchar_t* problem = g_path.Points.empty() ? S.PathNeedsPoints : nullptr;
+        if (!g_ui.AttachShip && !IsSinglePlayer())
+        {
+            const fl::Vec3& ship = fl::ObjRW_GetPosition(fl::GetPlayerObjRW());
+            for (const camera_path::Pose& p : g_path.Points)
+                if (DistanceTo(p, ship) > kMultiplayerRange) problem = S.PathTooFar;
+        }
+        if (!problem) return true;
+        g_ui.PanelOpen = true;
+        g_ui.Tab = TabCamera;
+        ShowToast(problem, true);
+        SyncUiStrings();
+        return false;
+    }
+
     void ApplyCamera(fl::SpaceCamera* cam, float dt)
     {
         if (!g_active) return;
@@ -478,6 +862,11 @@ namespace
             return;
         }
         if (g_ui.Natural) return;
+        if (OwnCamera())
+        {
+            ApplyOwnCamera(cam, playerRW, dt);
+            return;
+        }
 
         void* watchedRW = nullptr;
         if (g_ui.Mode == NpcView)
@@ -512,11 +901,11 @@ namespace
         {
             float basis[9];
             ComputeChaseBasis(shipObj, dt, basis);
-            MatToQuat(basis, targetQ);
+            rotation::MatToQuat(basis, targetQ);
         }
         else
         {
-            MatToQuat(g_origMat, targetQ);
+            rotation::MatToQuat(g_origMat, targetQ);
         }
 
         if (!g_camInit)
@@ -529,8 +918,8 @@ namespace
         std::memcpy(prev, g_rotation, sizeof(prev));
         float resp = kResponse[g_ui.Smooth];
         float alpha = (resp > 0.f) ? (1.f - std::exp(-resp * std::max(dt, 0.f))) : 1.f;
-        Slerp(prev, targetQ, alpha, g_rotation);
-        QuatToMat(g_rotation, cam->World);
+        rotation::Slerp(prev, targetQ, alpha, g_rotation);
+        rotation::QuatToMat(g_rotation, cam->World);
 
         fl::Vec3 center{};
         float radius = fl::g_api.CObject_GetPhysicalRadiusR
@@ -576,6 +965,10 @@ void Shutdown()
 
 void Stop()
 {
+    EndObsRecording();
+    g_closing = false;
+    g_photo   = false;
+    g_editing = false;
     RestoreCamera();
     UpdateLights(nullptr);
     g_npcStealth.store(false, std::memory_order_release);
@@ -627,14 +1020,42 @@ void Stop()
         g_restoreCockpit = false;
         fl::SetSpaceCameraPlayerPreference(0);
         if (fl::GetPlayerShipObject() && fl::GetActiveSpaceCamera() == fl::GetThirdPersonCamera())
-            fl::SwitchSpaceCameraMode("first_person", nullptr);
+            fl::SwitchSpaceCameraMode("first_person");
     }
 
     if (wasActive)
         ++g_uiVersion;
 }
 
-void Start()
+void RequestStop()
+{
+    if (!g_active) return;
+    if (g_obsStarted && !g_closing)
+    {
+        EndObsRecording();
+        g_closing = true;
+        g_closingSince = GetTickCount();
+        return;
+    }
+    Stop();
+}
+
+void TakeScreenshot()
+{
+    if (g_photo) return;
+    if (g_active || !g_inFlight)
+    {
+        g_captureFrame = true; // while filming, on bases and in menus: the picture as it is
+        return;
+    }
+    g_ui.NpcLost = false;
+    if (!PrepareNpcCamera()) return;
+    g_photo = true;
+    g_photoFrames = 0;
+    BeginShot();
+}
+
+static void StartShot(bool withObs)
 {
     if (g_active || !g_inFlight) return;
     void* ship = fl::GetPlayerShipObject();
@@ -644,22 +1065,19 @@ void Start()
     g_ui.PickerOpen = false;
     g_ui.NpcLost = false;
 
-    if (g_ui.Mode == NpcView && !g_ui.Natural)
+    // Rather refuse than let somebody fly a whole scene that nobody records
+    obs_client::State obs = obs_client::GetState();
+    withObs = withObs && config::g_cfg.ObsEnabled;
+    if (withObs && obs != obs_client::State::Ready && obs != obs_client::State::Recording)
     {
-        void* target = SelectedNpcObjRW();
-        if (!target)
-        {
-            g_ui.PanelOpen = true;
-            g_ui.Tab = TabCamera;
-            SyncUiStrings();
-            return;
-        }
-        if (g_focusInit && fl::g_api.BaseWatcher_Set)
-        {
-            const void* watchable = reinterpret_cast<const char*>(target) + fl::exe::kObjRW_WatchableOffset;
-            fl::g_api.BaseWatcher_Set(&g_focus, watchable);
-        }
+        g_ui.PanelOpen = true;
+        g_ui.Tab = TabCapture;
+        SyncUiStrings();
+        ShowToast(ObsStateText(obs), true);
+        return;
     }
+
+    if (!PrepareNpcCamera() || !PreparePath()) return;
 
     if (IsSinglePlayer() && (g_ui.Speed || g_ui.Rate || g_ui.Side || g_ui.Vertical || g_ui.Ghost || g_ui.God || g_ui.Hidden))
     {
@@ -680,11 +1098,24 @@ void Start()
     }
 
     BeginShot();
+
+    g_obsAbort = false;
+    if (withObs && obs == obs_client::State::Ready) // else already recording by hand
+    {
+        g_obsStarted = true;
+        g_obsRuns = false;
+        obs_client::StartRecord();
+    }
+}
+
+void Start()
+{
+    StartShot(true);
 }
 
 void QuickStart()
 {
-    if (g_active) Stop();
+    if (g_active) RequestStop();
     else Start();
 }
 
@@ -702,18 +1133,37 @@ void ToggleButtonVisible()
 
 void OnRenderTick()
 {
-    if (!g_inFlight && !g_active) return;
+    PollObs();
+    PollScreenshots();
     DWORD now = GetTickCount();
-    if (!fl::GetPlayerShipObject() || (now - g_lastSpaceTick > kSpaceTickTimeoutMs))
+    if (g_closing && (obs_client::GetState() != obs_client::State::Recording || now - g_closingSince > kObsStopTimeoutMs))
+        Stop();
+
+    if (!g_inFlight && !g_active) return;
+    // Space state is over once several frames came without it. The time alone is not enough:
+    // a single long frame (loading, shader compilation) must not end a running shot.
+    ++g_framesSinceSpaceTick;
+    bool leftSpace = g_framesSinceSpaceTick > kSpaceTickMaxFrames && now - g_lastSpaceTick > kSpaceTickTimeoutMs;
+    if (!fl::GetPlayerShipObject() || leftSpace)
     {
         if (g_active) Stop();
         g_inFlight = false;
     }
 }
 
+void OnFrameDrawn(flvm_d3d8::IDirect3DDevice8* dev)
+{
+    if (!g_captureFrame) return;
+    g_captureFrame = false;
+    if (!screenshot::Capture(dev))
+        ShowToast(i18n::Get(config::g_cfg.Language).ShotFailed, true);
+    if (g_photo) Stop();
+}
+
 void OnSpaceFrame(float dt)
 {
     g_lastSpaceTick = GetTickCount();
+    g_framesSinceSpaceTick = 0;
     fl::SpaceCamera* cam = fl::GetActiveSpaceCamera();
     void* playerShip     = fl::GetPlayerShipObject();
     bool validCam = cam && (cam == fl::GetFirstPersonCamera() ||
@@ -759,28 +1209,35 @@ void OnSpaceFrame(float dt)
     }
 
     if (g_inFlight && !g_active)
+    {
         UpdateNpcPreview();
+        SelectPath();
+    }
 
     UpdateLights((g_active && !g_ui.Lights) ? playerShip : nullptr);
 
-    void* playerRW = (g_active && !g_ui.Sound) ? fl::GetPlayerObjRW() : nullptr;
+    void* playerRW = (Filming() && !g_ui.Sound) ? fl::GetPlayerObjRW() : nullptr;
     g_silentInstance.store(playerRW ? fl::ObjRW_GetIndex(playerRW) : -1, std::memory_order_relaxed);
 
     if (g_active)
     {
         // Guard against missed button-up after Alt+Tab
-        if (g_steering && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0)
+        if (g_steering && !fl::IsPrimaryMouseButtonDown())
             g_steering = false;
 
         int mx = fl::GetCursorX();
         int my = fl::GetCursorY();
-        bool reveal = !g_steering && mx >= 0 && my >= 0 && mx < kExitRevealWidth && my < kExitRevealHeight;
+        float scale = overlay_ui::Scale();
+        bool reveal = !g_steering && !g_photo && mx >= 0 && my >= 0 &&
+                      static_cast<float>(mx) < kExitRevealWidth * scale && static_cast<float>(my) < kExitRevealHeight * scale;
         if (reveal != g_revealExit)
         {
             g_revealExit = reveal;
             ++g_uiVersion;
         }
         ApplyCamera(cam, dt);
+        if (g_active && g_photo && ++g_photoFrames >= kPhotoSettleFrames)
+            g_captureFrame = true;
     }
     else
     {
@@ -801,25 +1258,69 @@ bool Recording()   { return g_active.load(std::memory_order_acquire); }
 bool InFlight()    { return g_inFlight; }
 bool KeepView()    { return g_active.load(std::memory_order_relaxed) && g_ui.Natural; }
 bool ShowExit()    { return g_revealExit; }
-bool MuteChatter() { return g_active.load(std::memory_order_relaxed) && !g_ui.Chatter; }
+bool MuteChatter() { return Filming() && !g_ui.Chatter; }
 
 uint32_t SelectedScore()
 {
-    if (!g_active || g_ui.Track <= 0) return 0;
+    if (!Filming() || g_ui.Track <= 0) return 0;
     const auto& tracks = soundtrack::Tracks();
     return (g_ui.Track <= static_cast<int>(tracks.size())) ? tracks[g_ui.Track - 1].Id : 0;
 }
 
+bool FlownByHand()
+{
+    return g_active.load(std::memory_order_relaxed) && OwnCamera() && !g_photo && (g_editing || g_ui.Mode == FreeView);
+}
+
+void FreeCameraKey(unsigned vk)
+{
+    if (!g_editing) return;
+    if (vk == VK_RETURN)
+    {
+        if (!g_camInit) return;
+        if (g_path.Points.size() >= path_store::kMaxPoints) return;
+        g_path.Points.push_back(g_freeCam.Get());
+    }
+    else if (vk == VK_BACK && !g_path.Points.empty())
+    {
+        g_path.Points.pop_back();
+    }
+    else
+    {
+        return;
+    }
+    RebuildCurve();
+    SavePath();
+    SyncUiStrings();
+}
+
+void ReadFreeCameraMouse()
+{
+    if (!FlownByHand()) return;
+    // Freelancer adds up the movement in the position of its cursor. Take it from there and put
+    // the cursor back, so that it never reaches a border and the ship is not steered.
+    int cx = fl::GetSurfaceWidth() / 2;
+    int cy = fl::GetSurfaceHeight() / 2;
+    g_lookX += fl::GetCursorX() - cx;
+    g_lookY += fl::GetCursorY() - cy;
+    fl::SetSoftwareCursor(cx, cy);
+}
+
 void SteeringButton(bool down)
 {
-    if (g_steering == down) return;
+    if (g_steering == down || !Filming()) return;
     g_steering = down;
     CenterVideoCursor();
 }
 
 bool HandleMouseWheel(int notches)
 {
-    if (!notches || !g_active || !IsSinglePlayer() || fl::IsDockingCameraCurrent())
+    if (notches && FlownByHand())
+    {
+        g_freeCam.ChangeSpeed(notches);
+        return true;
+    }
+    if (!notches || !Filming() || !IsSinglePlayer() || fl::IsDockingCameraCurrent())
         return false;
     void* pilot = fl::GetPlayerShipObject();
     if (!pilot) return false;
@@ -900,22 +1401,122 @@ float StrafeForceScale(const void* ship, bool vertical)
 const UiState& GetUiState() { return g_ui; }
 uint32_t GetUiVersion()     { return g_uiVersion; }
 
+bool GetToast(std::wstring& text, bool& isError)
+{
+    if (g_toast.empty() || (g_active && !g_editing)) return false; // never inside a shot
+    DWORD now = GetTickCount();
+    if (g_toastSince == 0) g_toastSince = now ? now : 1;
+    if (now - g_toastSince > kToastMs)
+    {
+        g_toast.clear();
+        g_photosSaved = 0;
+        return false;
+    }
+    text = g_toast;
+    isError = g_toastError;
+    return true;
+}
+
+bool GetPathEditor(std::wstring& status, std::vector<GuidePoint>& curve, std::vector<GuidePoint>& points)
+{
+    curve.clear();
+    points.clear();
+    if (!g_editing || !g_camInit) return false;
+
+    const auto& S = i18n::Get(config::g_cfg.Language);
+    wchar_t buf[96];
+    std::swprintf(buf, 96, L"%ls: %d%ls  \u00B7  %ls: %.0f m/s", S.PointsSet, static_cast<int>(g_path.Points.size()),
+                  g_path.Points.size() >= path_store::kMaxPoints ? L" (max.)" : L"", S.CameraSpeed,
+                  static_cast<double>(g_freeCam.Speed()));
+    status = buf;
+
+    for (const camera_path::Pose& p : g_path.Points) points.push_back(Project(p));
+    if (points.size() > 1)
+    {
+        int steps = std::min(static_cast<int>(points.size() - 1) * kGuideStepsPerPart, kGuideStepsMax);
+        for (int i = 0; i <= steps; ++i)
+            curve.push_back(Project(g_curve.At(static_cast<float>(i) / static_cast<float>(steps))));
+    }
+    return true;
+}
+
 void OnAction(const char* action, int dir, int index)
 {
     if (!action) return;
     if (std::strcmp(action, "stop") == 0)
     {
-        Stop();
+        RequestStop();
         return;
     }
     if (g_active || !fl::GetPlayerShipObject()) return;
 
     g_ui.NpcLost = false;
+    bool deleteConfirmed = g_ui.ConfirmDelete;
+    g_ui.ConfirmDelete = false;
+
+    if (std::strcmp(action, "photo") == 0)
+    {
+        TakeScreenshot();
+        return;
+    }
 
     if (std::strcmp(action, "start") == 0)
     {
         Start();
         return;
+    }
+    else if (std::strcmp(action, "path_preview") == 0)
+    {
+        StartShot(false);
+        return;
+    }
+    else if (std::strcmp(action, "path_edit") == 0)
+    {
+        if (!g_inFlight || !OwnCamera()) return;
+        SelectPath();
+        g_editing = true;
+        BeginShot();
+        return;
+    }
+    else if (std::strcmp(action, "path_delete") == 0)
+    {
+        g_ui.ConfirmDelete = !deleteConfirmed && !g_path.Points.empty();
+        if (deleteConfirmed && g_pathSlot >= 0)
+        {
+            path_store::Delete(g_pathSystem, g_pathSlot);
+            g_path = path_store::Path{};
+            RebuildCurve();
+        }
+    }
+    else if (std::strcmp(action, "path_slot") == 0)
+    {
+        g_ui.PathSlot = (g_ui.PathSlot + dir + path_store::kSlots) % path_store::kSlots;
+        SelectPath();
+    }
+    else if (std::strcmp(action, "path_time") == 0)
+    {
+        g_path.Seconds = StepSorted(kDurations, g_path.Seconds, dir);
+        SavePath();
+    }
+    else if (std::strcmp(action, "path_soft") == 0) { g_path.Soft = !g_path.Soft; SavePath(); }
+    else if (std::strcmp(action, "path_end") == 0)  { g_ui.PathEndsVideo = !g_ui.PathEndsVideo; }
+    else if (std::strcmp(action, "attach") == 0)
+    {
+        g_ui.AttachShip = !g_ui.AttachShip;
+        SelectPath();
+    }
+    else if (std::strcmp(action, "look_at") == 0)
+    {
+        if (g_ui.Mode == PathView)
+        {
+            g_path.LookAtShip = !g_path.LookAtShip;
+            RebuildCurve();
+            SavePath();
+        }
+        else
+        {
+            g_freeLookAtShip = !g_freeLookAtShip;
+        }
     }
     else if (std::strcmp(action, "panel") == 0)
     {
@@ -932,6 +1533,13 @@ void OnAction(const char* action, int dir, int index)
     else if (std::strcmp(action, "tab_camera") == 0) { g_ui.Tab = TabCamera; g_ui.PickerOpen = g_ui.HelpOpen = false; }
     else if (std::strcmp(action, "tab_audio") == 0)  { g_ui.Tab = TabAudio;  g_ui.PickerOpen = g_ui.HelpOpen = false; }
     else if (std::strcmp(action, "tab_flight") == 0) { g_ui.Tab = TabFlight; g_ui.PickerOpen = g_ui.HelpOpen = false; }
+    else if (std::strcmp(action, "tab_capture") == 0) { g_ui.Tab = TabCapture; g_ui.PickerOpen = g_ui.HelpOpen = false; }
+    else if (std::strcmp(action, "obs") == 0)
+    {
+        config::SaveObsEnabled(!config::g_cfg.ObsEnabled);
+        if (config::g_cfg.ObsEnabled) ConnectObs();
+        else obs_client::Disable();
+    }
     else if (std::strcmp(action, "natural") == 0)    { g_ui.Natural = !g_ui.Natural; g_ui.Mode = PilotView; }
     else if (std::strcmp(action, "lights") == 0)     { g_ui.Lights = !g_ui.Lights; }
     else if (std::strcmp(action, "sound") == 0)      { g_ui.Sound = !g_ui.Sound; }
@@ -975,17 +1583,15 @@ void OnAction(const char* action, int dir, int index)
         g_ui.Ghost = g_ui.God = g_ui.Hidden = false;
         g_ui.Sound = g_ui.Lights = g_ui.Chatter = true;
         g_ui.Natural = false;
+        g_ui.AttachShip = g_freeLookAtShip = false;
+        g_ui.PathEndsVideo = true;
         g_ui.Track = g_ui.Page = 0;
     }
     else if (IsSinglePlayer())
     {
         if (std::strcmp(action, "speed") == 0)
         {
-            auto first = std::begin(kSpeeds), last = std::end(kSpeeds);
-            auto it = (dir > 0) ? std::upper_bound(first, last, g_ui.Speed)
-                                : std::lower_bound(first, last, g_ui.Speed);
-            g_ui.Speed = (dir > 0) ? (it == last ? 0 : *it)
-                                   : *(it == first ? last - 1 : it - 1);
+            g_ui.Speed = StepSorted(kSpeeds, g_ui.Speed, dir);
         }
         else if (std::strcmp(action, "rate") == 0)     { StepIdx(g_ui.Rate, kRates, dir); }
         else if (std::strcmp(action, "side") == 0)     { StepIdx(g_ui.Side, kStrength, dir); }

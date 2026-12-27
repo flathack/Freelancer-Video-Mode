@@ -193,6 +193,7 @@ Direct3DCreate8Fn g_origDirect3DCreate8 = nullptr;
 CreateDeviceFn    g_origCreateDevice    = nullptr;
 ResetFn           g_origReset           = nullptr;
 flvm_d3d8::IDirect3DDevice8* g_device   = nullptr;
+bool              g_deviceFromPipeline  = false; // found without the CreateDevice hook
 void**            g_createDevSlot       = nullptr;
 void**            g_resetSlot           = nullptr;
 
@@ -256,7 +257,10 @@ HRESULT __stdcall Hook_CreateDevice(flvm_d3d8::IDirect3D8* d3d, UINT adapter, UI
         overlay_ui::OnLostDevice();
     HRESULT hr = g_origCreateDevice(d3d, adapter, devType, focusWnd, behavior, pp, outDev);
     if (SUCCEEDED(hr) && outDev && *outDev)
+    {
+        g_deviceFromPipeline = false;
         AttachDeviceResetHook(*outDev);
+    }
     return hr;
 }
 
@@ -331,7 +335,7 @@ bool HandleKeyMessage(UINT msg, WPARAM wp, LPARAM lp)
     bool firstPress = (lp & kKeyPreviousStateBit) == 0;
     if (wp == VK_ESCAPE && video_mode::Recording())
     {
-        video_mode::Stop();
+        video_mode::RequestStop();
         return true;
     }
     if (firstPress && config::g_cfg.ToggleKey && wp == config::g_cfg.ToggleKey)
@@ -341,19 +345,26 @@ bool HandleKeyMessage(UINT msg, WPARAM wp, LPARAM lp)
             video_mode::ToggleButtonVisible();
             return true;
         }
+        if (video_mode::Recording())
+            return true; // F10 would open the window menu in windowed mode
     }
     if (firstPress && config::g_cfg.QuickStartKey && wp == config::g_cfg.QuickStartKey)
     {
-        if (video_mode::Recording())
-        {
-            video_mode::Stop();
-            return true;
-        }
-        if (video_mode::InFlight())
+        if (video_mode::Recording() || video_mode::InFlight())
         {
             video_mode::QuickStart();
             return true;
         }
+    }
+    if (firstPress && config::g_cfg.ScreenshotKey && wp == config::g_cfg.ScreenshotKey)
+    {
+        video_mode::TakeScreenshot();
+        return true;
+    }
+    if (msg == WM_KEYDOWN && video_mode::FlownByHand())
+    {
+        if (firstPress) video_mode::FreeCameraKey(static_cast<unsigned>(wp));
+        return true; // the ship must not react
     }
     return false;
 }
@@ -412,9 +423,14 @@ void __cdecl Hook_PreMouseFrameUpdate()
     EnsureWndProcHooked();
     video_mode::OnRenderTick();
     if (auto* dev = GetD3DDevice())
+    {
+        // The scene is complete, neither our overlay nor the cursor has been drawn yet
+        video_mode::OnFrameDrawn(dev);
         overlay_ui::Render(dev);
+    }
     using Fn = void(__cdecl*)();
     reinterpret_cast<Fn>(fl::exe::kMouseFrameUpdate)();
+    video_mode::ReadFreeCameraMouse();
 }
 
 unsigned char __cdecl Hook_KeyMapRouteMouseEvent(void* record)
@@ -426,6 +442,8 @@ unsigned char __cdecl Hook_KeyMapRouteMouseEvent(void* record)
 
         if (overlay_ui::HandleMouseButton(buttonIdx, isDown))
             return 1;
+        if (isDown && video_mode::FlownByHand())
+            return 1; // the release goes on to the game, in case the button was already held
 
         if (buttonIdx == 0 && video_mode::Recording())
             video_mode::SteeringButton(isDown);
@@ -733,7 +751,8 @@ void* BuildMusicOverrideStub()
 
 flvm_d3d8::IDirect3DDevice8* GetD3DDevice()
 {
-    if (!g_device)
+    // Without the CreateDevice hook nobody reports a replaced device, so look every time
+    if (!g_device || g_deviceFromPipeline)
     {
         // Fallback: retail RP8.dll stores IDirect3DDevice8* at DALib::Pipeline + kRp8DeviceOffset
         HMODULE dalib = GetModuleHandleA("DALib.dll");
@@ -744,7 +763,12 @@ flvm_d3d8::IDirect3DDevice8* GetD3DDevice()
             if (pipe && *pipe)
             {
                 auto* dev = *reinterpret_cast<flvm_d3d8::IDirect3DDevice8**>(*pipe + fl::exe::kRp8DeviceOffset);
-                if (dev) AttachDeviceResetHook(dev);
+                if (dev && dev != g_device)
+                {
+                    if (g_device) overlay_ui::OnLostDevice();
+                    g_deviceFromPipeline = true;
+                    AttachDeviceResetHook(dev);
+                }
             }
         }
     }

@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace config
@@ -13,6 +14,14 @@ namespace
 {
     std::string g_dllDir;
     std::string g_iniPath;
+    HMODULE     g_module = nullptr;
+
+    std::string ReadText(const char* key, const char* fallback)
+    {
+        char buf[512] = {};
+        GetPrivateProfileStringA("VideoMode", key, fallback, buf, sizeof(buf), g_iniPath.c_str());
+        return buf;
+    }
 
     std::string ToLower(std::string s)
     {
@@ -64,6 +73,7 @@ std::string GetDllDirectory()
 
 void Init(HMODULE selfModule)
 {
+    g_module = selfModule;
     char path[MAX_PATH] = {};
     if (GetModuleFileNameA(selfModule, path, MAX_PATH) > 0)
     {
@@ -99,6 +109,34 @@ void Init(HMODULE selfModule)
 
     GetPrivateProfileStringA("VideoMode", "QuickStartKey", "F9", keyBuf, sizeof(keyBuf), g_iniPath.c_str());
     g_cfg.QuickStartKey = ParseVkName(keyBuf, VK_F9);
+    g_cfg.ScreenshotKey = ParseVkName(ReadText("ScreenshotKey", "F11").c_str(), VK_F11);
+
+    g_cfg.UiScale = static_cast<float>(std::atof(ReadText("UiScale", "0").c_str()));
+    if (g_cfg.UiScale > 0.f)
+        g_cfg.UiScale = std::clamp(g_cfg.UiScale, 0.5f, 4.f);
+    g_cfg.ScreenshotDir = ReadText("ScreenshotDir", "");
+    g_cfg.ObsEnabled = GetPrivateProfileIntA("VideoMode", "ObsRecording", 0, g_iniPath.c_str()) != 0;
+    ReloadObs();
+}
+
+void ReloadObs()
+{
+    g_cfg.ObsHost = ReadText("ObsHost", "127.0.0.1");
+    g_cfg.ObsPort = GetPrivateProfileIntA("VideoMode", "ObsPort", 4455, g_iniPath.c_str());
+    g_cfg.ObsPassword = ReadText("ObsPassword", "");
+}
+
+void SaveObsEnabled(bool enabled)
+{
+    g_cfg.ObsEnabled = enabled;
+    WritePrivateProfileStringA("VideoMode", "ObsRecording", enabled ? "1" : "0", g_iniPath.c_str());
+}
+
+void PinModule()
+{
+    HMODULE self = nullptr;
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                       reinterpret_cast<LPCSTR>(g_module), &self);
 }
 
 void SavePosition(int x, int y)

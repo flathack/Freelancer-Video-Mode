@@ -70,10 +70,16 @@ struct D3DPRESENT_PARAMETERS
 
 // Constants matching d3d8types.h
 constexpr UINT  D3DFMT_A8R8G8B8          = 21;
+constexpr UINT  D3DFMT_X8R8G8B8          = 22;
+constexpr UINT  D3DFMT_R5G6B5            = 23;
+constexpr UINT  D3DFMT_X1R5G5B5          = 24;
+constexpr UINT  D3DFMT_A1R5G5B5          = 25;
 constexpr UINT  D3DPOOL_DEFAULT          = 0;
 constexpr UINT  D3DPOOL_MANAGED          = 1;
 constexpr DWORD D3DUSAGE_DYNAMIC         = 0x00000200L;
 constexpr DWORD D3DLOCK_DISCARD          = 0x00002000L;
+constexpr DWORD D3DLOCK_READONLY         = 0x00000010L;
+constexpr UINT  D3DPT_TRIANGLELIST       = 4;
 constexpr UINT  D3DPT_TRIANGLESTRIP      = 5;
 constexpr UINT  D3DSBT_ALL               = 1;
 
@@ -175,6 +181,10 @@ constexpr int kD3D8Slot_CreateDevice = 15;
 constexpr int kDevSlot_Reset                 = 14;
 constexpr int kDevSlot_Present               = 15;
 constexpr int kDevSlot_CreateTexture         = 20;
+constexpr int kDevSlot_CreateRenderTarget    = 25;
+constexpr int kDevSlot_CreateImageSurface    = 27;
+constexpr int kDevSlot_CopyRects             = 28;
+constexpr int kDevSlot_GetRenderTarget       = 32;
 constexpr int kDevSlot_EndScene              = 35;
 constexpr int kDevSlot_SetViewport           = 40;
 constexpr int kDevSlot_GetViewport           = 41;
@@ -198,6 +208,14 @@ constexpr int kDevSlot_SetPixelShader        = 88;
 constexpr int kTexSlot_Release               = 2;
 constexpr int kTexSlot_LockRect              = 16;
 constexpr int kTexSlot_UnlockRect            = 17;
+
+// IDirect3DSurface8 (inherits IUnknown):
+//   3 GetDevice, 4 SetPrivateData, 5 GetPrivateData, 6 FreePrivateData, 7 GetContainer,
+//   8 GetDesc, 9 LockRect, 10 UnlockRect
+constexpr int kSurfSlot_Release              = 2;
+constexpr int kSurfSlot_GetDesc              = 8;
+constexpr int kSurfSlot_LockRect             = 9;
+constexpr int kSurfSlot_UnlockRect           = 10;
 
 template <typename Fn>
 inline Fn VTableFn(void* obj, int slot)
@@ -284,6 +302,57 @@ inline HRESULT Dev_DeleteStateBlock(IDirect3DDevice8* dev, DWORD token)
 {
     using Fn = HRESULT(__stdcall*)(IDirect3DDevice8*, DWORD);
     return VTableFn<Fn>(dev, kDevSlot_DeleteStateBlock)(dev, token);
+}
+
+inline HRESULT Dev_CreateRenderTarget(IDirect3DDevice8* dev, UINT w, UINT h, UINT fmt, UINT multiSample,
+                                      BOOL lockable, IDirect3DSurface8** out)
+{
+    using Fn = HRESULT(__stdcall*)(IDirect3DDevice8*, UINT, UINT, UINT, UINT, BOOL, IDirect3DSurface8**);
+    return VTableFn<Fn>(dev, kDevSlot_CreateRenderTarget)(dev, w, h, fmt, multiSample, lockable, out);
+}
+
+inline HRESULT Dev_CreateImageSurface(IDirect3DDevice8* dev, UINT w, UINT h, UINT fmt, IDirect3DSurface8** out)
+{
+    using Fn = HRESULT(__stdcall*)(IDirect3DDevice8*, UINT, UINT, UINT, IDirect3DSurface8**);
+    return VTableFn<Fn>(dev, kDevSlot_CreateImageSurface)(dev, w, h, fmt, out);
+}
+
+// Copies the whole surface.
+inline HRESULT Dev_CopyRects(IDirect3DDevice8* dev, IDirect3DSurface8* src, IDirect3DSurface8* dst)
+{
+    using Fn = HRESULT(__stdcall*)(IDirect3DDevice8*, IDirect3DSurface8*, const RECT*, UINT,
+                                   IDirect3DSurface8*, const POINT*);
+    return VTableFn<Fn>(dev, kDevSlot_CopyRects)(dev, src, nullptr, 0, dst, nullptr);
+}
+
+inline HRESULT Dev_GetRenderTarget(IDirect3DDevice8* dev, IDirect3DSurface8** out)
+{
+    using Fn = HRESULT(__stdcall*)(IDirect3DDevice8*, IDirect3DSurface8**);
+    return VTableFn<Fn>(dev, kDevSlot_GetRenderTarget)(dev, out);
+}
+
+inline ULONG Surf_Release(IDirect3DSurface8* surf)
+{
+    using Fn = ULONG(__stdcall*)(IDirect3DSurface8*);
+    return VTableFn<Fn>(surf, kSurfSlot_Release)(surf);
+}
+
+inline HRESULT Surf_GetDesc(IDirect3DSurface8* surf, D3DSURFACE_DESC* desc)
+{
+    using Fn = HRESULT(__stdcall*)(IDirect3DSurface8*, D3DSURFACE_DESC*);
+    return VTableFn<Fn>(surf, kSurfSlot_GetDesc)(surf, desc);
+}
+
+inline HRESULT Surf_LockRect(IDirect3DSurface8* surf, D3DLOCKED_RECT* locked, const RECT* rect, DWORD flags)
+{
+    using Fn = HRESULT(__stdcall*)(IDirect3DSurface8*, D3DLOCKED_RECT*, const RECT*, DWORD);
+    return VTableFn<Fn>(surf, kSurfSlot_LockRect)(surf, locked, rect, flags);
+}
+
+inline HRESULT Surf_UnlockRect(IDirect3DSurface8* surf)
+{
+    using Fn = HRESULT(__stdcall*)(IDirect3DSurface8*);
+    return VTableFn<Fn>(surf, kSurfSlot_UnlockRect)(surf);
 }
 
 inline ULONG Tex_Release(IDirect3DTexture8* tex)
